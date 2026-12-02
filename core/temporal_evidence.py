@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import json
+import logging
 import shutil
 import subprocess
 import uuid
@@ -23,6 +24,8 @@ import numpy as np
 
 from config import EVIDENCE_FOLDER
 from core.frame_annotate import annotate_frame
+
+logger = logging.getLogger(__name__)
 
 EVIDENCE_PRE_SEC = 3.0
 EVIDENCE_POST_SEC = 3.0
@@ -278,6 +281,7 @@ class TemporalEvidenceBuffer:
     jpeg_quality: int = DEFAULT_JPEG_QUALITY
     max_frames: int = DEFAULT_MAX_FRAMES
     run_id: str | int | None = None
+    live_capture: bool = False
     _frames: deque[BufferedFrame] = field(default_factory=deque)
     _open_episodes: dict[tuple[str, int], EvidenceEpisode] = field(default_factory=dict)
     _finalized: list[EvidenceEpisode] = field(default_factory=list)
@@ -591,6 +595,11 @@ class TemporalEvidenceBuffer:
         annotated_writer = None
         annotated_failed = False
         written = 0
+        clip_fps = self.fps
+        if self.live_capture and len(ep.spill) > 1:
+            elapsed = ep.spill[-1].timestamp_sec - ep.spill[0].timestamp_sec
+            if elapsed > 0:
+                clip_fps = min(self.fps, (len(ep.spill) - 1) / elapsed)
         preferred_candidate: dict[str, Any] | None = None
         preferred_frame: np.ndarray | None = None
         preferred_reason: str | None = None
@@ -662,11 +671,10 @@ class TemporalEvidenceBuffer:
                     continue
                 if writer is None:
                     h, w = img.shape[:2]
-                    fps = float(self.fps) if self.fps > 0 else 1.0
                     writer = cv2.VideoWriter(
                         str(clip_path),
                         cv2.VideoWriter_fourcc(*"mp4v"),
-                        fps,
+                        clip_fps,
                         (w, h),
                     )
                     if not writer.isOpened():
@@ -679,7 +687,7 @@ class TemporalEvidenceBuffer:
                     img = cv2.resize(img, (w, h))
                 writer.write(img)
                 try:
-                    if annotated_failed:
+                    if annotated_failed or self.live_capture:
                         continue
                     annotated = annotate_frame(
                         img,
@@ -771,10 +779,11 @@ class TemporalEvidenceBuffer:
             )
             marker = out_dir / ".finalized"
             marker.write_text("ok", encoding="utf-8")
-            self._finalized.append(ep)
+            if not self.live_capture:
+                self._finalized.append(ep)
             self._cleanup_spool(ep)
             return ep
-        except Exception:
+        except Exception as exc:
             if writer is not None:
                 writer.release()
             if annotated_writer is not None:
@@ -786,6 +795,9 @@ class TemporalEvidenceBuffer:
             ep.clip_path = None
             ep.annotated_clip_path = None
             self._open_episodes[key] = ep
+            if self.live_capture and write_clip and isinstance(exc, (cv2.error, TemporalEvidenceFinalizationError)):
+                logger.warning("Retaining CCTV frame sequence after clip encoder failure: %s", exc)
+                return self.finalize_episode(violation_type, track_id, now_sec=ts, write_clip=False, _key=key)
             raise
 
     def finalize_all(self, now_sec: float) -> list[EvidenceEpisode]:

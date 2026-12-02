@@ -29,11 +29,13 @@ from core.frame_annotate import TrajectoryOverlay, annotate_frame
 from core.gpu_inference_slot import PRIORITY_LIVE_FRAME, gpu_inference_slot
 from core.model_capability import extract_model_class_names
 from core.scene_annotation import load_scene_annotation
+from core.temporal_evidence import EVIDENCE_POST_SEC, EVIDENCE_PRE_SEC, TemporalEvidenceBuffer
 from core.tracker import TrackState
 from core.motorcycle_detail import MotorcycleDetailCollector
 from core.pickup_detail_review import PickupDetailCollector
 from core.pickup_person_scan import PickupPersonCropScanner
 from core.video_processor import (
+    _apply_finalized_episode,
     _detail_collection_enabled,
     _pickup_detail_collection_enabled,
     _pickup_person_scan_enabled,
@@ -42,6 +44,31 @@ from core.video_processor import (
 from core.violation_config import load_enabled_violations
 from core.violation_engine import RuleDiagnostics, RuleEngineState, evaluate_detection_rules
 from database import db
+
+
+_LIVE_EVIDENCE_FPS = 5
+
+
+def _live_evidence_buffer(camera_id: int, session_id: str) -> TemporalEvidenceBuffer:
+    return TemporalEvidenceBuffer(
+        source_key=f"camera_{camera_id}", run_id=session_id, fps=_LIVE_EVIDENCE_FPS,
+        max_frames=int(EVIDENCE_PRE_SEC * _LIVE_EVIDENCE_FPS) + 2, live_capture=True,
+    )
+
+
+def _finalize_live_evidence(
+    buffer: TemporalEvidenceBuffer, timestamp_sec: float, *, closing: bool = False,
+) -> None:
+    try:
+        episodes = buffer.finalize_all(timestamp_sec) if closing else buffer.finalize_due(timestamp_sec)
+        for episode in episodes:
+            _apply_finalized_episode(episode)
+    except Exception:
+        logger.exception("Could not finalize CCTV evidence for %s", buffer.source_key)
+        try:
+            buffer.abort()
+        except OSError:
+            logger.exception("Could not clean up unfinished CCTV evidence for %s", buffer.source_key)
 
 
 def live_capability_diagnostics(capabilities: dict[str, Any]) -> list[str]:
@@ -230,6 +257,9 @@ class LiveStreamWorker(threading.Thread):
         pickup_person_scanner = None
         persisted_motorcycle_candidates = 0
         persisted_pickup_candidates = 0
+        evidence_buffer = _live_evidence_buffer(self.camera["id"], live_session_id)
+        last_decoded_sec = 0.0
+        next_sample_sec = 0.0
 
         try:
             while not self._stop_event.is_set():
@@ -237,6 +267,7 @@ class LiveStreamWorker(threading.Thread):
                 if not ok:
                     self.status = "reconnecting"
                     cap.release()
+                    _finalize_live_evidence(evidence_buffer, last_decoded_sec, closing=True)
                     if plate_collector is not None:
                         plate_collector.flush("stream_reconnected")
                     time.sleep(2)
@@ -245,6 +276,8 @@ class LiveStreamWorker(threading.Thread):
                         # New session identity isolates all post-reconnect
                         # observations from pending crops in the old session.
                         live_session_id = f"{uuid.uuid4().hex}_{self.camera['id']}"
+                        evidence_buffer = _live_evidence_buffer(self.camera["id"], live_session_id)
+                        next_sample_sec = 0.0
                         if plate_runtime is not None:
                             try:
                                 plate_collector = plate_runtime.new_collector(
@@ -261,6 +294,13 @@ class LiveStreamWorker(threading.Thread):
                 with self._frame_lock:
                     self._last_decoded_at = time.monotonic()
                 frame_number += 1
+                timestamp_sec = time.monotonic() - started
+                last_decoded_sec = timestamp_sec
+                sampled = timestamp_sec >= next_sample_sec - 1e-6
+                if sampled:
+                    self._buffer_evidence_frame(evidence_buffer, frame, frame_number, timestamp_sec)
+                    next_sample_sec = timestamp_sec + 1 / _LIVE_EVIDENCE_FPS
+                _finalize_live_evidence(evidence_buffer, timestamp_sec)
                 if frame_number % frame_skip != 0:
                     continue
 
@@ -288,7 +328,6 @@ class LiveStreamWorker(threading.Thread):
                         and _pickup_person_scan_enabled(),
                     )
 
-                timestamp_sec = time.monotonic() - started
                 # Lowest-priority user of the single GPU: never wait and never
                 # queue. This reservation covers both the main frame detector
                 # and the optional pickup-crop person pass; if other work holds
@@ -346,6 +385,8 @@ class LiveStreamWorker(threading.Thread):
                     rule_diagnostic_revision,
                 )
                 by_track = {int(d["track_id"]): d for d in tracked}
+                if events and not sampled:
+                    self._buffer_evidence_frame(evidence_buffer, frame, frame_number, timestamp_sec)
                 for event in events:
                     det = by_track.get(event.track_id)
                     evidence_path = None
@@ -380,7 +421,24 @@ class LiveStreamWorker(threading.Thread):
                         ),
                         vehicle_class=event.vehicle_class,
                         timestamp_sec=event.timestamp_sec,
+                        evidence_pre_sec=EVIDENCE_PRE_SEC,
+                        evidence_post_sec=EVIDENCE_POST_SEC,
+                        episode_start_sec=event.timestamp_sec,
                     )
+                    try:
+                        evidence_buffer.begin_episode(
+                            violation_type=event.violation_type,
+                            track_id=event.track_id,
+                            confirmed_at_sec=event.timestamp_sec,
+                            still_path=evidence_path,
+                            vehicle_crop_path=vehicle_evidence_path,
+                            review_id=review_id,
+                            track_identity_epoch=det.get("track_identity_epoch") if det is not None else None,
+                        )
+                        # Live clips use a fixed post-roll, including for sustained rules.
+                        evidence_buffer.end_episode(event.violation_type, event.track_id, event.timestamp_sec)
+                    except Exception:
+                        logger.exception("Could not start CCTV evidence for review %s", review_id)
                     if plate_collector is not None and det is not None:
                         plate_collector.register(
                             review_id=int(review_id),
@@ -393,6 +451,7 @@ class LiveStreamWorker(threading.Thread):
                 if plate_collector is not None:
                     plate_collector.observe(frame, frame_number, timestamp_sec, tracked)
         finally:
+            _finalize_live_evidence(evidence_buffer, last_decoded_sec, closing=True)
             if motorcycle_collector is not None:
                 try:
                     motorcycle_collector.wrap_up()
@@ -422,6 +481,16 @@ class LiveStreamWorker(threading.Thread):
                     self._gpu_skipped_frames,
                 )
             self.status = "stopped"
+
+
+    @staticmethod
+    def _buffer_evidence_frame(
+        buffer: TemporalEvidenceBuffer, frame: Any, frame_number: int, timestamp_sec: float,
+    ) -> None:
+        try:
+            buffer.push(frame, frame_number, timestamp_sec, finalize_due=False)
+        except (OSError, cv2.error):
+            logger.exception("Could not buffer CCTV frame for %s", buffer.source_key)
 
 
 class StreamManager:
