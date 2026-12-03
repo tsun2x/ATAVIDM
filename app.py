@@ -147,9 +147,11 @@ def api_support_diagnostics():
             if run.get(key) not in allowed:
                 run[key] = "unknown"
         run.pop("stage", None)
-    payload = {"format_version": 1, "generated_utc": datetime.utcnow().isoformat(timespec="seconds") + "Z",
-               "notes": ["Activity covers this server process only and resets on restart.", "Free-text errors, file names, paths, media, credentials and request parameters are excluded.", "Counts are observations, not accuracy measurements."],
-               "recent_activity": support_diagnostics.recent_activity(), "recent_processing_runs": runs}
+    payload = {"format_version": 2, "generated_utc": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+               "notes": ["Request activity resets on restart. Recent CCTV activity is saved across restarts.", "Free-text errors, file names, paths, media, credentials and request parameters are excluded.", "Counts are observations, not accuracy measurements."],
+               "recent_activity": support_diagnostics.recent_activity(),
+               "recent_cctv_activity": support_diagnostics.recent_cctv_activity(),
+               "recent_processing_runs": runs}
     return Response(json.dumps(payload, separators=(",", ":")), mimetype="application/json",
                     headers={"Content-Disposition": "attachment; filename=tavidm-diagnostics.json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 

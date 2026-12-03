@@ -23,6 +23,7 @@ from core.detection_config import (
     VIOLATION_TRUCK_BAN,
     confidence_band,
 )
+from core import support_diagnostics
 from core.detector import Detector, DetectorError, enforce_object_class_contract
 from core.evidence import save_evidence_snapshot, save_vehicle_crop
 from core.frame_annotate import TrajectoryOverlay, annotate_frame
@@ -47,6 +48,7 @@ from database import db
 
 
 _LIVE_EVIDENCE_FPS = 5
+_SUPPORT_SAMPLE_INTERVAL_SEC = 120
 
 
 def _live_evidence_buffer(camera_id: int, session_id: str) -> TemporalEvidenceBuffer:
@@ -129,7 +131,11 @@ class LiveStreamWorker(threading.Thread):
         self._last_decoded_at: float | None = None
         self._last_inferred_at: float | None = None
         self._last_published_at: float | None = None
+        self._decoded_frames = 0
+        self._inferred_frames = 0
+        self._published_frames = 0
         self._gpu_skipped_frames = 0
+        self._support_session_id = uuid.uuid4().hex
         self.status = "starting"
         self.error: str | None = None
         self.diagnostics: list[str] = []
@@ -174,6 +180,7 @@ class LiveStreamWorker(threading.Thread):
             with self._frame_lock:
                 self._latest_jpeg = buffer.tobytes()
                 self._last_published_at = time.monotonic()
+                self._published_frames += 1
 
     def frame_activity(self) -> dict[str, float | int | None]:
         """Ages use the worker's monotonic clock and count only newly published images."""
@@ -186,10 +193,29 @@ class LiveStreamWorker(threading.Thread):
                 "last_decoded_age_sec": age(self._last_decoded_at),
                 "last_inferred_age_sec": age(self._last_inferred_at),
                 "last_published_age_sec": age(self._last_published_at),
+                "decoded_frames": self._decoded_frames,
+                "inferred_frames": self._inferred_frames,
+                "published_frames": self._published_frames,
                 "gpu_skipped_frames": self._gpu_skipped_frames,
             }
 
-    def run(self) -> None:  # noqa: C901 — single sequential pipeline loop
+    def _record_support_activity(self, event: str) -> None:
+        support_diagnostics.record_cctv_activity(
+            self.camera["id"], self._support_session_id, event, self.frame_activity()
+        )
+
+    def run(self) -> None:
+        self._record_support_activity("started")
+        try:
+            self._run_stream()
+        except Exception:
+            self._record_support_activity("worker_error")
+            raise
+        else:
+            if self.status == "stopped":
+                self._record_support_activity("stopped")
+
+    def _run_stream(self) -> None:  # noqa: C901 — single sequential pipeline loop
         params = load_rule_parameters()
         enabled_violations = load_enabled_violations()
         try:
@@ -198,6 +224,7 @@ class LiveStreamWorker(threading.Thread):
         except DetectorError as exc:
             self.status = "error"
             self.error = str(exc)
+            self._record_support_activity("detector_error")
             return
 
         # Class-roster contract before the capture loop: a 15-class
@@ -207,6 +234,7 @@ class LiveStreamWorker(threading.Thread):
         except DetectorError as exc:
             self.status = "error"
             self.error = str(exc)
+            self._record_support_activity("detector_error")
             return
 
         model_classes = extract_model_class_names(detector)
@@ -242,6 +270,7 @@ class LiveStreamWorker(threading.Thread):
             cap.release()
             self.status = "error"
             self.error = f"Cannot open stream for camera {self.camera['id']}."
+            self._record_support_activity("open_failed")
             return
 
         self.status = "live"
@@ -260,12 +289,21 @@ class LiveStreamWorker(threading.Thread):
         evidence_buffer = _live_evidence_buffer(self.camera["id"], live_session_id)
         last_decoded_sec = 0.0
         next_sample_sec = 0.0
+        next_support_sample_at = time.monotonic() + _SUPPORT_SAMPLE_INTERVAL_SEC
+        support_disconnected = False
 
         try:
             while not self._stop_event.is_set():
+                now = time.monotonic()
+                if now >= next_support_sample_at:
+                    self._record_support_activity("sample")
+                    next_support_sample_at = now + _SUPPORT_SAMPLE_INTERVAL_SEC
                 ok, frame = cap.read()
                 if not ok:
                     self.status = "reconnecting"
+                    if not support_disconnected:
+                        self._record_support_activity("disconnected")
+                        support_disconnected = True
                     cap.release()
                     _finalize_live_evidence(evidence_buffer, last_decoded_sec, closing=True)
                     if plate_collector is not None:
@@ -293,6 +331,12 @@ class LiveStreamWorker(threading.Thread):
 
                 with self._frame_lock:
                     self._last_decoded_at = time.monotonic()
+                    self._decoded_frames += 1
+                if support_disconnected:
+                    self._record_support_activity("reconnected")
+                    support_disconnected = False
+                elif self._decoded_frames == 1:
+                    self._record_support_activity("connected")
                 frame_number += 1
                 timestamp_sec = time.monotonic() - started
                 last_decoded_sec = timestamp_sec
@@ -344,6 +388,7 @@ class LiveStreamWorker(threading.Thread):
                     raw = detector.track_frame(frame, conf=conf_threshold, timestamp_sec=timestamp_sec)
                     with self._frame_lock:
                         self._last_inferred_at = time.monotonic()
+                        self._inferred_frames += 1
                     tracked = track_state.update(raw, now=timestamp_sec)
                     pickup_person_detections = pickup_person_scanner.scan(
                         frame, tracked, timestamp_sec=timestamp_sec

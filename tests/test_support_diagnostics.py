@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 
 from core import support_diagnostics
 
@@ -27,12 +29,19 @@ def test_support_export_is_admin_only_and_excludes_private_data(client, monkeypa
     support_diagnostics.record_request("api_process_video", 200)
     support_diagnostics.record_request("api_confirm_review", 409, {"review_id": 23})
     support_diagnostics.record_request("rtsp://password-secret", 500)
+    support_diagnostics.record_cctv_activity(
+        2, "a" * 32, "started", {"decoded_frames": 0, "rtsp_url": "rtsp://password-secret"}
+    )
     response = client.get(route)
     assert response.status_code == 200
     assert "attachment" in response.headers["Content-Disposition"]
     assert response.headers["Cache-Control"] == "no-store"
     assert b"password-secret" not in response.data
     data = response.get_json()
+    event, = data["recent_cctv_activity"]
+    assert event["camera_id"] == 2
+    assert event["event"] == "started"
+    assert event["decoded_frames"] == 0
     assert data["recent_processing_runs"][0]["class_counts"] == {"truck": 2}
     assert data["recent_processing_runs"][0]["frame_coverage"] == {"decoded_frames": 8, "inference_frames": 4}
     assert data["recent_processing_runs"][0]["model_classes"] == ["person", "motorcycle"]
@@ -61,3 +70,23 @@ def test_activity_is_bounded():
     for _ in range(600):
         support_diagnostics.record_request("api_process_video", 200)
     assert len(support_diagnostics.recent_activity()) == 500
+
+
+def test_cctv_activity_survives_a_new_process_and_stays_bounded(test_db_path, monkeypatch):
+    monkeypatch.setattr(support_diagnostics, "_CCTV_LIMIT", 3)
+    session = "b" * 32
+    support_diagnostics.record_cctv_activity(2, session, "started", {})
+    support_diagnostics.record_cctv_activity(2, session, "disconnected", {"decoded_frames": 45})
+    support_diagnostics.record_cctv_activity(2, session, "reconnected", {"decoded_frames": 46})
+    support_diagnostics.record_cctv_activity(2, session, "stopped", {"decoded_frames": 55})
+    support_diagnostics.record_cctv_activity(2, "rtsp://secret", "stopped", {})
+
+    result = subprocess.check_output([
+        sys.executable, "-c",
+        "import json; from core.support_diagnostics import recent_cctv_activity; "
+        "print(json.dumps(recent_cctv_activity()))",
+    ], text=True)
+    events = json.loads(result)
+    assert [event["event"] for event in events] == ["disconnected", "reconnected", "stopped"]
+    assert [event["decoded_frames"] for event in events] == [45, 46, 55]
+    assert all(event["session_id"] == session for event in events)

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from core import live_stream, plate_runtime, temporal_evidence
+from core import live_stream, plate_runtime, support_diagnostics, temporal_evidence
 from core.violation_engine import ViolationEvent
 
 
@@ -74,6 +74,17 @@ def test_live_event_saves_playable_clip_with_available_post_roll(
 
     monkeypatch.setattr(live_stream, "evaluate_detection_rules", emit)
     worker.run()
+
+    history = support_diagnostics.recent_cctv_activity()
+    events = ["started", "connected"]
+    if ending == "reconnect":
+        events.extend(["disconnected", "reconnected"])
+    assert [entry["event"] for entry in history] == [*events, "stopped"]
+    assert len({entry["session_id"] for entry in history}) == 1
+    expected_decoded = last_frame + (6 if ending == "reconnect" else 1)
+    assert history[-1]["decoded_frames"] == expected_decoded
+    assert history[-1]["inferred_frames"] == expected_decoded
+    assert history[-1]["published_frames"] == expected_decoded
 
     rows, total = test_db.list_review_queue()
     assert total == 1 and rows[0]["video_id"] is None
