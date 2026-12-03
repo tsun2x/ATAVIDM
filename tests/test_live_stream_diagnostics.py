@@ -11,6 +11,18 @@ from core.live_stream import (
 from core.violation_engine import RuleEngineState, ViolationEvent, evaluate_detection_rules
 
 
+def test_rtsp_capture_uses_bounded_open_and_read(monkeypatch):
+    from core import live_stream
+
+    calls = []
+    monkeypatch.setattr(live_stream.cv2, "VideoCapture", lambda *args: calls.append(args))
+    live_stream._open_camera_capture("rtsp://camera/stream")
+    assert calls == [("rtsp://camera/stream", live_stream.cv2.CAP_FFMPEG, [
+        live_stream.cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000,
+        live_stream.cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000,
+    ])]
+
+
 def test_reading_cached_jpeg_does_not_refresh_publish_time(monkeypatch):
     import numpy as np
     from core import live_stream

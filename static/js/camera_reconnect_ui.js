@@ -2,8 +2,21 @@
 (function (global) {
     "use strict";
 
+    function rememberedCamera(storage, cameraId) {
+        const key = "tavidm.live.camera";
+        try {
+            if (cameraId === undefined) return storage().getItem(key);
+            if (cameraId === null) storage().removeItem(key);
+            else storage().setItem(key, String(cameraId));
+        } catch (_) {
+            // Storage can be unavailable in a restricted browser.
+        }
+        return null;
+    }
+
     function create(controller, options) {
         var pendingImageSrc = null;
+        var attachmentCount = 0;
         options = options || {};
 
         function setStatus(message) {
@@ -12,10 +25,12 @@
 
         function observe(camera, status, running) {
             if (!camera) return "idle";
+            if (status === "reconnecting") pendingImageSrc = null;
             var result = controller.observe(status, running, function () {
-                pendingImageSrc = camera.stream_url + "?reconnect=" + Date.now();
+                attachmentCount += 1;
+                pendingImageSrc = camera.stream_url + "?reconnect=" + Date.now() + "-" + attachmentCount;
                 if (typeof options.showImage === "function") options.showImage(pendingImageSrc);
-                setStatus("Updated camera worker is live; attaching to its stream…");
+                setStatus("Camera is receiving frames. Attaching to the preview…");
             });
             if (result === "timeout") {
                 setStatus("Camera restart is taking too long. Select the camera again to retry.");
@@ -37,7 +52,7 @@
                 if (!pendingImageSrc || src !== pendingImageSrc) return false;
                 pendingImageSrc = null;
                 if (!controller.imageLoaded()) return false;
-                setStatus("Reconnected to the updated camera stream.");
+                setStatus("Reconnected to the camera stream.");
                 return true;
             },
             imageFailed: function (src) {
@@ -55,5 +70,5 @@
         };
     }
 
-    global.TAVIDMLiveCameraReconnectUI = { create: create };
+    global.TAVIDMLiveCameraReconnectUI = { create: create, rememberedCamera: rememberedCamera };
 })(typeof window !== "undefined" ? window : global);

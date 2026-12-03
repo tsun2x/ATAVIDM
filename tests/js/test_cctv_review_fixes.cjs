@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
 require("../../static/js/camera_reconnect.js");
 require("../../static/js/camera_reconnect_ui.js");
 require("../../static/js/zone_template_cache.js");
@@ -46,13 +47,13 @@ async function run() {
     assert.equal(ui.observe(camera, "live", true), "attaching");
     assert.equal(urls.length, 1);
     assert.equal(urls[0].startsWith(camera.stream_url + "?reconnect="), true);
-    assert.equal(statuses.at(-1).includes("attaching"), true);
+    assert.equal(statuses.at(-1).toLowerCase().includes("attaching"), true);
     assert.equal(ui.observe(camera, "live", true), "waiting");
     assert.equal(urls.length, 1, "repeated status polls must not multiply MJPEG requests");
     assert.equal(ui.imageLoaded("/stale-stream"), false);
-    assert.equal(statuses.at(-1).includes("attaching"), true, "live status alone must not claim attachment success");
+    assert.equal(statuses.at(-1).toLowerCase().includes("attaching"), true, "live status alone must not claim attachment success");
     assert.equal(ui.imageLoaded(urls[0]), true);
-    assert.equal(statuses.at(-1), "Reconnected to the updated camera stream.");
+    assert.equal(statuses.at(-1), "Reconnected to the camera stream.");
 
     // A save callback that arrives after its replacement is already live uses
     // the same production path, and independent viewers own independent state.
@@ -69,6 +70,25 @@ async function run() {
     assert.equal(urls.length, 3);
     assert.equal(ui.imageLoaded(urls[2]), true);
     assert.equal(secondViewer.imageLoaded(otherUrls[0]), true);
+
+    for (let i = 0; i < 30; i++) {
+        assert.equal(ui.observe(camera, "reconnecting", true), "waiting");
+    }
+    assert.equal(ui.observe(camera, "live", true), "attaching");
+    assert.equal(urls.length, 4, "reattach after an RTSP drop even without a camera settings change");
+
+    const values = new Map();
+    const storage = () => ({
+        getItem: (key) => values.get(key) ?? null,
+        setItem: (key, value) => values.set(key, value),
+        removeItem: (key) => values.delete(key)
+    });
+    const remember = global.TAVIDMLiveCameraReconnectUI.rememberedCamera;
+    remember(storage, camera.id);
+    assert.equal(remember(storage), "7", "camera selection survives a new page");
+    remember(storage, null);
+    assert.equal(remember(storage), null, "stopping clears the saved camera");
+    assert.equal(remember(() => { throw new Error("Storage blocked"); }), null);
 
     const immediateUrls = [];
     const immediate = global.TAVIDMLiveCameraReconnectUI.create(
@@ -90,7 +110,63 @@ async function run() {
     assert.match(liveMonitorSource, /cameraReconnectUI\.begin\(camera, stream\.status, stream\.running\)/);
     assert.match(liveMonitorSource, /cameraReconnectUI\.imageLoaded\(feedImage\.getAttribute\("src"\)\)/);
     assert.match(liveMonitorSource, /cameraReconnectUI\.imageFailed\(feedImage\.getAttribute\("src"\)\)/);
+    assert.match(liveMonitorSource, /function restoreCamera\(\)/);
+    assert.match(liveMonitorSource, /event\.persisted\) restoreCamera\(\)/);
     assert.ok(liveMonitorTemplate.indexOf("js/camera_reconnect_ui.js") < liveMonitorTemplate.indexOf("js/live_monitor.js"));
+
+    let uploadLookups = 0;
+    const requests = [];
+    function mountLiveMonitor() {
+        const handlers = {};
+        const classList = { add() {}, remove() {}, toggle() {} };
+        const pageEvents = {};
+        const button = { classList, dataset: { camera: JSON.stringify(camera) } };
+        const elements = {
+            feedImage: { classList, addEventListener() {}, removeAttribute() { this.src = null; } },
+            cameraList: { querySelectorAll: () => [button], addEventListener() {} },
+            videoList: { querySelectorAll() { uploadLookups++; return []; }, addEventListener() {} },
+            activeSourceName: {},
+            sourceMeta: {},
+            feedStatus: {},
+            btnStopStream: { classList, addEventListener: (event, cb) => { handlers[event] = cb; } },
+        };
+        vm.runInNewContext(liveMonitorSource, {
+            document: {
+                getElementById: (id) => elements[id] ?? null,
+                querySelectorAll: () => [], addEventListener() {},
+            },
+            window: {
+                location: { search: "" }, sessionStorage: storage(),
+                TAVIDMCameraReconnect: global.TAVIDMCameraReconnect,
+                TAVIDMLiveCameraReconnectUI: global.TAVIDMLiveCameraReconnectUI,
+                TavidmCrossingSummary: {
+                    createSelectionGuard: () => ({ clear() {} }),
+                    createCrossingLoader: () => ({}),
+                },
+                addEventListener: (event, cb) => { pageEvents[event] = cb; },
+            },
+            setInterval() {}, clearInterval() {},
+            fetch: async (url, options) => {
+                requests.push([url, options?.method]);
+                return { ok: true, headers: { get: () => "" } };
+            },
+        });
+        return { elements, handlers, pageEvents };
+    }
+
+    remember(storage, camera.id);
+    const returned = mountLiveMonitor();
+    assert.match(returned.elements.feedImage.src, /cameras\/7\/stream\?t=/);
+    assert.equal(uploadLookups, 0, "the saved camera wins over the default upload selection");
+    returned.elements.feedImage.src = null;
+    returned.pageEvents.pageshow({ persisted: true });
+    assert.match(returned.elements.feedImage.src, /cameras\/7\/stream\?t=/);
+    returned.handlers.click();
+    assert.equal(returned.elements.feedImage.src, null);
+    assert.ok(requests.some(([url, method]) => url === "/api/cameras/7/stop" && method === "POST"));
+    const afterStop = mountLiveMonitor();
+    assert.equal(afterStop.elements.feedImage.src, undefined);
+    assert.equal(uploadLookups, 1, "a stopped camera does not auto-start after navigation");
 
     const cache = global.TAVIDMZoneTemplateCache;
     const old = { id: 1, template_name: "Existing" };

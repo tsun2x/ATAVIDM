@@ -1117,7 +1117,7 @@ def _stub_live_pipeline(monkeypatch, live, detector_cls, capture):
     monkeypatch.setattr(live, "evaluate_detection_rules", lambda *a, **k: [])
     monkeypatch.setattr(live, "save_evidence_snapshot", lambda *a, **k: None)
     monkeypatch.setattr(live, "save_vehicle_crop", lambda *a, **k: None)
-    monkeypatch.setattr(live.cv2, "VideoCapture", lambda url: capture)
+    monkeypatch.setattr(live.cv2, "VideoCapture", lambda *_args: capture)
 
 
 class TestLiveStreamFrameReservation:

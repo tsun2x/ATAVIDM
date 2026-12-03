@@ -26,8 +26,17 @@ def test_live_event_saves_playable_clip_with_available_post_roll(
             nonlocal now
             frame_num = int(now * 4)
             now += 0.25
-            if ending == "reconnect" and frame_num == last_frame + 1:
-                return False, None
+            if frame_num == 0:
+                assert worker.status == "starting"
+            if ending == "reconnect":
+                if frame_num == last_frame + 1:
+                    assert worker.latest_jpeg() is not None
+                    return False, None
+                if frame_num in (last_frame + 2, last_frame + 3):
+                    assert worker.status == "reconnecting"
+                    assert worker.latest_jpeg() is None
+                    if frame_num == last_frame + 2:
+                        return False, None
             stop_frame = last_frame + 6 if ending == "reconnect" else last_frame
             if frame_num == stop_frame:
                 worker.stop()
@@ -46,7 +55,7 @@ def test_live_event_saves_playable_clip_with_available_post_roll(
                      "timestamp_sec": timestamp_sec}]
 
     original_capture = live_stream.cv2.VideoCapture
-    monkeypatch.setattr(live_stream.cv2, "VideoCapture", lambda _url: Capture())
+    monkeypatch.setattr(live_stream.cv2, "VideoCapture", lambda *_args: Capture())
     monkeypatch.setattr(live_stream, "time", SimpleNamespace(monotonic=lambda: now, sleep=lambda _: None))
     monkeypatch.setattr(live_stream, "Detector", Detector)
     monkeypatch.setattr(live_stream, "enforce_object_class_contract", lambda _detector: None)
@@ -81,7 +90,7 @@ def test_live_event_saves_playable_clip_with_available_post_roll(
         events.extend(["disconnected", "reconnected"])
     assert [entry["event"] for entry in history] == [*events, "stopped"]
     assert len({entry["session_id"] for entry in history}) == 1
-    expected_decoded = last_frame + (6 if ending == "reconnect" else 1)
+    expected_decoded = last_frame + (5 if ending == "reconnect" else 1)
     assert history[-1]["decoded_frames"] == expected_decoded
     assert history[-1]["inferred_frames"] == expected_decoded
     assert history[-1]["published_frames"] == expected_decoded

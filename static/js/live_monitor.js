@@ -51,7 +51,8 @@
         cameraReconnectUI.imageLoaded(feedImage.getAttribute("src"));
     });
     feedImage?.addEventListener("error", function () {
-        cameraReconnectUI.imageFailed(feedImage.getAttribute("src"));
+        const result = cameraReconnectUI.imageFailed(feedImage.getAttribute("src"));
+        if (activeCamera && result === "idle" && !cameraReconnect.isPending()) cameraReconnect.begin();
     });
 
     function esc(value) {
@@ -69,7 +70,13 @@
         feedPlaceholder?.classList.remove("d-none");
     }
 
+    function rememberCamera(cameraId) {
+        return window.TAVIDMLiveCameraReconnectUI.rememberedCamera(() => window.sessionStorage, cameraId);
+    }
+
     function clearActive() {
+        if (activeCamera) feedImage?.removeAttribute("src");
+        rememberCamera(null);
         document.querySelectorAll(".camera-item.active").forEach(function (el) {
             el.classList.remove("active");
         });
@@ -151,12 +158,13 @@
     function selectCamera(camera, btn) {
         clearActive();
         activeCamera = camera;
+        rememberCamera(camera.id);
         cameraReconnectUI.reset();
         btn.classList.add("active");
         activeSourceName.textContent = camera.name;
         sourceMeta.textContent = camera.location || "RTSP stream";
         feedStatus.textContent = "Connecting to stream…";
-        liveIndicator?.classList.remove("d-none");
+        liveIndicator?.classList.add("d-none");
         btnStopStream?.classList.remove("d-none");
         if (window.TAVIDM_USER_ROLE === "admin") {
             btnEditAnnotation?.classList.remove("d-none");
@@ -169,15 +177,35 @@
             fetch("/api/cameras/" + camera.id + "/stream-status")
                 .then(function (r) { return r.json(); })
                 .then(function (payload) {
-                    if (!activeCamera || activeCamera.id !== camera.id) return;
+                    if (activeCamera !== camera) return;
+                    liveIndicator?.classList.toggle("d-none", payload.status !== "live" || !payload.running);
                     feedStatus.textContent = "Stream: " + payload.status +
                         (payload.error ? " — " + payload.error : "") +
                         ((payload.diagnostics || []).length
                             ? " — " + payload.diagnostics.join("; ")
                             : "");
                     cameraReconnectUI.observe(camera, payload.status, payload.running);
+                })
+                .catch(function () {
+                    if (activeCamera !== camera) return;
+                    liveIndicator?.classList.add("d-none");
+                    feedStatus.textContent = "Could not check camera status. Retrying…";
                 });
         }, 5000);
+    }
+
+    function restoreCamera() {
+        const id = rememberCamera();
+        if (id === null || !cameraList) return false;
+        for (const button of cameraList.querySelectorAll(".camera-item[data-camera]")) {
+            const camera = JSON.parse(button.dataset.camera);
+            if (String(camera.id) === id) {
+                selectCamera(camera, button);
+                return true;
+            }
+        }
+        rememberCamera(null);
+        return false;
     }
 
     cameraList?.addEventListener("click", function (e) {
@@ -190,10 +218,16 @@
 
     btnStopStream?.addEventListener("click", function () {
         if (!activeCamera) return;
-        fetch("/api/cameras/" + activeCamera.id + "/stop", { method: "POST" })
-            .then(function () {
-                feedStatus.textContent = "Stream stopped.";
-                clearActive();
+        const camera = activeCamera;
+        clearActive();
+        feedStatus.textContent = "Stopping the camera…";
+        fetch("/api/cameras/" + camera.id + "/stop", { method: "POST" })
+            .then(function (response) {
+                if (!response.ok) throw new Error("Camera stop failed");
+                if (!activeCamera && !activeVideo) feedStatus.textContent = "Stream stopped.";
+            })
+            .catch(function () {
+                if (!activeCamera && !activeVideo) feedStatus.textContent = "Could not stop the camera. Select it to check its status.";
             });
     });
 
@@ -1117,7 +1151,7 @@
     // A page refresh does not start another processing run. Re-select the
     // active upload so the operator immediately sees the existing run's
     // persisted progress and the page resumes its status polling.
-    if (!jobsTarget.videoId && !jobsTarget.runId && videoList) {
+    if (!jobsTarget.videoId && !jobsTarget.runId && !restoreCamera() && videoList) {
         const activeRow = Array.from(videoList.querySelectorAll(".camera-item"))
             .map(function (button) {
                 try {
@@ -1187,6 +1221,9 @@
             });
     }
 
+    window.addEventListener("pageshow", function (event) {
+        if (event.persisted) restoreCamera();
+    });
     refreshAlerts();
     setInterval(refreshAlerts, 10000);
 })();

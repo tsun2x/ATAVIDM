@@ -51,6 +51,16 @@ _LIVE_EVIDENCE_FPS = 5
 _SUPPORT_SAMPLE_INTERVAL_SEC = 120
 
 
+def _open_camera_capture(url: str) -> cv2.VideoCapture:
+    if not url.lower().startswith(("rtsp://", "rtsps://")):
+        return cv2.VideoCapture(url)
+    # Open/read timeouts are open-only properties on the FFmpeg backend.
+    return cv2.VideoCapture(url, cv2.CAP_FFMPEG, [
+        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000,
+        cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000,
+    ])
+
+
 def _live_evidence_buffer(camera_id: int, session_id: str) -> TemporalEvidenceBuffer:
     return TemporalEvidenceBuffer(
         source_key=f"camera_{camera_id}", run_id=session_id, fps=_LIVE_EVIDENCE_FPS,
@@ -263,7 +273,7 @@ class LiveStreamWorker(threading.Thread):
             logger.exception("plate OCR collector unavailable; continuing without plate OCR")
             plate_collector = None
 
-        cap = cv2.VideoCapture(self.camera["rtsp_url"])
+        cap = _open_camera_capture(self.camera["rtsp_url"])
         if not cap.isOpened():
             if plate_collector is not None:
                 plate_collector.flush("stream_start_failed")
@@ -273,7 +283,6 @@ class LiveStreamWorker(threading.Thread):
             self._record_support_activity("open_failed")
             return
 
-        self.status = "live"
         track_state = TrackState(stationary_px=float(params["stationary_px"]))
         rule_state = RuleEngineState()
         rule_diagnostic_revision = 0
@@ -299,8 +308,11 @@ class LiveStreamWorker(threading.Thread):
                     self._record_support_activity("sample")
                     next_support_sample_at = now + _SUPPORT_SAMPLE_INTERVAL_SEC
                 ok, frame = cap.read()
-                if not ok:
+                if not ok or frame is None:
                     self.status = "reconnecting"
+                    with self._frame_lock:
+                        self._latest_jpeg = None
+                        self._latest_raw_jpeg = None
                     if not support_disconnected:
                         self._record_support_activity("disconnected")
                         support_disconnected = True
@@ -309,7 +321,9 @@ class LiveStreamWorker(threading.Thread):
                     if plate_collector is not None:
                         plate_collector.flush("stream_reconnected")
                     time.sleep(2)
-                    cap = cv2.VideoCapture(self.camera["rtsp_url"])
+                    if self.stop_requested:
+                        break
+                    cap = _open_camera_capture(self.camera["rtsp_url"])
                     if cap.isOpened():
                         # New session identity isolates all post-reconnect
                         # observations from pending crops in the old session.
@@ -326,17 +340,17 @@ class LiveStreamWorker(threading.Thread):
                             except Exception:  # noqa: BLE001 - OCR cannot stop live tracking
                                 logger.exception("plate collector unavailable after camera reconnect")
                                 plate_collector = None
-                        self.status = "live"
                     continue
 
                 with self._frame_lock:
                     self._last_decoded_at = time.monotonic()
                     self._decoded_frames += 1
-                if support_disconnected:
-                    self._record_support_activity("reconnected")
-                    support_disconnected = False
-                elif self._decoded_frames == 1:
+                self.status = "live"
+                if self._decoded_frames == 1:
                     self._record_support_activity("connected")
+                elif support_disconnected:
+                    self._record_support_activity("reconnected")
+                support_disconnected = False
                 frame_number += 1
                 timestamp_sec = time.monotonic() - started
                 last_decoded_sec = timestamp_sec

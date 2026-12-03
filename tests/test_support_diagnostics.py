@@ -16,6 +16,7 @@ def test_support_export_is_admin_only_and_excludes_private_data(client, monkeypa
     settings = client.get("/settings")
     assert settings.status_code == 200
     assert b"Download diagnostics" in settings.data
+    assert client.get("/review-queue").status_code == 200
     monkeypatch.setattr(application.db, "support_processing_summary", lambda: [{
         "id": 7, "video_id": 4, "status": "completed", "stage": "password-secret",
         "class_counts_json": json.dumps({"truck": 2, "rtsp://password-secret": 1}),
@@ -27,6 +28,7 @@ def test_support_export_is_admin_only_and_excludes_private_data(client, monkeypa
         "has_error": 1, "motorcycle_detail_count": 0, "pickup_detail_count": 0,
     }])
     support_diagnostics.record_request("api_process_video", 200)
+    support_diagnostics.record_request("api_camera_stream", 200, {"camera_id": 2, "rtsp_url": "rtsp://password-secret"})
     support_diagnostics.record_request("api_confirm_review", 409, {"review_id": 23})
     support_diagnostics.record_request("rtsp://password-secret", 500)
     support_diagnostics.record_cctv_activity(
@@ -46,6 +48,9 @@ def test_support_export_is_admin_only_and_excludes_private_data(client, monkeypa
     assert data["recent_processing_runs"][0]["frame_coverage"] == {"decoded_frames": 8, "inference_frames": 4}
     assert data["recent_processing_runs"][0]["model_classes"] == ["person", "motorcycle"]
     assert any(event["action"] == "api_process_video" for event in data["recent_activity"])
+    assert any(event["action"] == "review_queue" for event in data["recent_activity"])
+    assert any(event["action"] == "api_camera_stream" and event.get("camera_id") == 2
+               for event in data["recent_activity"])
     confirm = next(
         event for event in data["recent_activity"]
         if event["action"] == "api_confirm_review" and event.get("review_id") == 23

@@ -29,7 +29,7 @@ _TRACKED = frozenset({
     "api_process_bulk", "api_cancel_processing",
     "api_confirm_review", "api_review_decision", "api_confirm_case",
     "api_camera_stream", "api_camera_stream_status", "api_camera_stop",
-    "reports", "api_report_video_preview", "pickup_detail_review",
+    "reports", "api_report_video_preview", "review_queue", "pickup_detail_review",
     "api_pickup_detail_list", "motorcycle_detail_review",
     "api_motorcycle_detail_list", "api_motorcycle_detail_scan_now",
 })
@@ -40,6 +40,9 @@ def record_request(endpoint, status, view_args=None):
         return
     event = {"time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
              "action": endpoint, "http_status": int(status)}
+    camera_id = (view_args or {}).get("camera_id")
+    if type(camera_id) is int and camera_id > 0:
+        event["camera_id"] = camera_id
     video_id = (view_args or {}).get("video_id")
     if isinstance(video_id, int) and not isinstance(video_id, bool) and video_id > 0:
         event["video_id"] = video_id

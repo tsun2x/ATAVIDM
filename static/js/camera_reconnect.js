@@ -20,6 +20,12 @@
                 attachmentRequested = false;
             },
             observe: function (status, running, requestAttachment) {
+                if (status === "reconnecting") {
+                    if (!pending) attempts = 0;
+                    pending = true;
+                    attachmentRequested = false;
+                    return "waiting";
+                }
                 if (status === "stopping" && !pending) {
                     pending = true;
                     attempts = 0;
