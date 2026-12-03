@@ -287,11 +287,29 @@ def detail_env_path(test_db, candidate_id):
 
 
 def test_multiple_motorcycle_proposals_are_independent_and_no_violation_is_exclusive(
-    detail_enforcer, seeded, test_db, monkeypatch,
+    detail_enforcer, seeded, test_db, monkeypatch, tmp_path,
 ):
+    import config
     from database.review_revision import motorcycle_detail_review_revision
 
     video_id, candidate_id = seeded
+    source = tmp_path / "source.mp4"
+    writer = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (64, 48))
+    assert writer.isOpened()
+    try:
+        for frame_number in range(80):
+            writer.write(np.full((48, 64, 3), 3 * frame_number, dtype=np.uint8))
+    finally:
+        writer.release()
+    monkeypatch.setattr(config, "UPLOAD_FOLDER", str(tmp_path))
+    frames = json.loads(test_db.get_motorcycle_detail_candidate(candidate_id)["frames_json"])
+    frames[0].update(frame_number=40, timestamp_sec=4.0)
+    with test_db.db_session() as conn:
+        conn.execute("UPDATE videos SET filepath = ? WHERE id = ?", (str(source), video_id))
+        conn.execute(
+            "UPDATE motorcycle_detail_candidates SET frame_number = ?, timestamp_sec = ?, frames_json = ? WHERE id = ?",
+            (40, 4.0, json.dumps(frames), candidate_id),
+        )
     run_id = test_db.create_processing_run(video_id, "[]")
     test_db.start_processing_run(run_id)
     test_db.finish_processing_run(run_id)
@@ -344,7 +362,30 @@ def test_multiple_motorcycle_proposals_are_independent_and_no_violation_is_exclu
         "No Helmet", "No Side Mirror",
     }
     assert all(test_db.get_review_item(rid)["status"] == "pending" for rid in review_ids)
+    clip, = {test_db.get_review_item(rid)["evidence_clip_path"] for rid in review_ids}
+    assert clip, "Motorcycle proposals must carry a short evidence clip"
+    for review_id in review_ids:
+        response = detail_enforcer.get(f"/api/review-queue/{review_id}/evidence/clip")
+        try:
+            assert response.status_code == 200
+            assert response.mimetype == "video/mp4"
+        finally:
+            response.close()
+
+    capture = cv2.VideoCapture(str(Path(config.BASE_DIR) / clip))
+    try:
+        assert capture.isOpened()
+        assert capture.get(cv2.CAP_PROP_FRAME_COUNT) / capture.get(cv2.CAP_PROP_FPS) == pytest.approx(6.1)
+        ok, first_frame = capture.read()
+        assert ok and first_frame.mean() == pytest.approx(30, abs=8)
+    finally:
+        capture.release()
+
+    # Re-sending an older pending proposal supplies the missing clip in place.
+    with test_db.db_session() as conn:
+        conn.execute("UPDATE review_queue SET evidence_clip_path = NULL WHERE id = ?", (review_ids[0],))
     assert submit(["no_helmet", "no_side_mirror"], send=True).json["review_ids"] == review_ids
+    assert test_db.get_review_item(review_ids[0])["evidence_clip_path"] == clip
     assert len(test_db.list_review_items_for_video(video_id, status="pending")) == 2
 
     closed = submit(["no_violation"], send=False)

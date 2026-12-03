@@ -10,8 +10,10 @@ from __future__ import annotations
 import re
 import json
 import logging
+import math
 import shutil
 import subprocess
+import tempfile
 import uuid
 from collections import deque
 from collections.abc import Iterator
@@ -171,6 +173,68 @@ def _browser_compatible_clip(
         return None
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def save_source_evidence_clip(source: Path, destination: Path, frame_number: int) -> str | None:
+    """Store a short raw clip around an already-reviewed source frame."""
+    try:
+        if destination.is_file() and destination.stat().st_size > 0:
+            return _project_relative(destination)
+        if frame_number < 0:
+            return None
+
+        with tempfile.TemporaryDirectory(prefix=".clip-", dir=destination.parent) as scratch:
+            raw_clip = Path(scratch) / "evidence_clip.mp4"
+            capture = cv2.VideoCapture(str(source))
+            writer = None
+            included_event = False
+            try:
+                if not capture.isOpened():
+                    return None
+                fps = capture.get(cv2.CAP_PROP_FPS)
+                if not math.isfinite(fps) or not 0 < fps <= 240:
+                    return None
+                step = max(1, math.ceil(fps / 30))
+                start = max(0, frame_number - round(EVIDENCE_PRE_SEC * fps))
+                start += (frame_number - start) % step
+                end = frame_number + round(EVIDENCE_POST_SEC * fps)
+                if start and (
+                    not capture.set(cv2.CAP_PROP_POS_FRAMES, start)
+                    or capture.get(cv2.CAP_PROP_POS_FRAMES) != start
+                ):
+                    return None
+
+                for index in range(start, end + 1):
+                    if (index - start) % step:
+                        if not capture.grab():
+                            break
+                        continue
+                    ok, image = capture.read()
+                    if not ok:
+                        break
+                    if writer is None:
+                        height, width = image.shape[:2]
+                        writer = cv2.VideoWriter(
+                            str(raw_clip), cv2.VideoWriter_fourcc(*"mp4v"),
+                            fps / step, (width, height),
+                        )
+                        if not writer.isOpened():
+                            return None
+                    writer.write(image)
+                    included_event |= index == frame_number
+            finally:
+                capture.release()
+                if writer is not None:
+                    writer.release()
+
+            if not included_event or not raw_clip.is_file() or raw_clip.stat().st_size == 0:
+                return None
+            clip = _browser_compatible_clip(raw_clip) or raw_clip
+            clip.replace(destination)
+        return _project_relative(destination)
+    except (OSError, cv2.error):
+        logger.warning("Could not save short evidence from the source video")
+        return None
 
 
 def _slug(value: str) -> str:

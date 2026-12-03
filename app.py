@@ -3867,6 +3867,25 @@ def _motorcycle_saved_scene(row: dict[str, Any]) -> Path | None:
     return None
 
 
+def _motorcycle_is_current_result(row: dict[str, Any]) -> bool:
+    run = db.get_current_completed_result_run(row["video_id"]) if row.get("video_id") else None
+    return bool(run and run["id"] == row.get("processing_run_id"))
+
+
+def _motorcycle_promotion_clip(row: dict[str, Any], scene: Path) -> str | None:
+    from core.temporal_evidence import save_source_evidence_clip
+
+    video = _accessible_video(row["video_id"])
+    source = _private_file_path((video or {}).get("filepath"), [config.UPLOAD_FOLDER])
+    if source is None or not source.is_file():
+        return None
+    frame_number = int(row["frame_number"])
+    destination = scene.with_name(
+        f"review_clip_{row['processing_run_id']}_{row['id']}_f{frame_number}.mp4"
+    )
+    return save_source_evidence_clip(source, destination, frame_number)
+
+
 def _motorcycle_detail_to_ui(
     row: dict[str, Any], videos: dict[int, dict], linked_reviews: list[dict[str, Any]] | None = None,
     current_run: dict[str, Any] | None = None,
@@ -4527,14 +4546,21 @@ def api_motorcycle_detail_decision(candidate_id: int):
     frames = _detail_json(row.get("frames_json"), [])
     evidence_path = next((frame.get("scene_path") for frame in frames
                           if isinstance(frame, dict) and frame.get("scene_path")), None) if isinstance(frames, list) else None
+    clip_path = None
+    if (send_to_review and row.get("human_outcome") == expected_outcome
+            and motorcycle_detail_review_revision(row) == expected_revision
+            and _motorcycle_is_current_result(row)):
+        scene = _motorcycle_saved_scene(row)
+        if scene is not None:
+            # Decode/encode before taking the review write lock.
+            clip_path = _motorcycle_promotion_clip(row, scene)
     try:
         # Candidate outcome, linked queue item, and final case/no-case decision
         # share the SQLite write transaction; a failed decision rolls back all
         # three so the UI cannot say "reviewed" without recording the choice.
         with db.review_write_transaction():
             if review_saved_evidence:
-                run = db.get_current_completed_result_run(row["video_id"]) if row.get("video_id") else None
-                if not run or run["id"] != row.get("processing_run_id"):
+                if not _motorcycle_is_current_result(row):
                     raise ReviewDecisionConflict("This observation needs evidence from the current completed run.")
                 evidence_path = _motorcycle_saved_scene(row)
                 if evidence_path is None:
@@ -4569,7 +4595,12 @@ def api_motorcycle_detail_decision(candidate_id: int):
 
             for rule in insert_rules:
                 if rule in by_rule:
-                    targets.append(by_rule[rule])
+                    linked = by_rule[rule]
+                    if clip_path and not (linked["evidence_clip_path"] or linked["evidence_sequence_dir"]):
+                        db.update_review_temporal_evidence(
+                            linked["id"], evidence_clip_path=clip_path, only_if_unfinalized=True,
+                        )
+                    targets.append(linked)
                     continue
                 if not evidence_path or row.get("video_id") is None or row.get("processing_run_id") is None:
                     raise ReviewDecisionConflict("This candidate has no stored source-frame evidence.")
@@ -4582,6 +4613,7 @@ def api_motorcycle_detail_decision(candidate_id: int):
                     frame_number=int(row.get("frame_number") or 0),
                     timestamp_sec=float(row.get("timestamp_sec") or 0.0),
                     evidence_path=str(evidence_path),
+                    evidence_clip_path=clip_path,
                     reason_log=f"[motorcycle_detail_candidate:{candidate_id}] [human_review_choice] Candidate evidence submitted for explicit human classification.",
                     vehicle_class="motorcycle",
                     processing_run_id=int(row["processing_run_id"]),
