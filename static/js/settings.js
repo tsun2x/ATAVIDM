@@ -58,6 +58,7 @@
             crossing_block_sec: document.getElementById("crossingBlock")?.value,
             lane_flow_degrees: document.getElementById("laneFlow")?.value,
             flow_tolerance_degrees: document.getElementById("flowTolerance")?.value,
+            counterflow_persist_sec: document.getElementById("counterflowDuration")?.value,
             max_concurrent_video_jobs: document.getElementById("maxConcurrentVideoJobs")?.value,
             max_concurrent_jobs_per_account: document.getElementById("maxConcurrentJobsPerAccount")?.value,
             enabled_violations: enabledViolations,

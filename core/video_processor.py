@@ -838,6 +838,11 @@ def process_video(
             _legacy_progress(frames_done, total_frames or frames_done)
 
         diagnostics_payload = diagnostics.as_dict()
+        if rule_state.counterflow_observations:
+            diagnostics_payload["counterflow"] = {
+                "observations": dict(rule_state.counterflow_observations),
+                "longest_opposite_sec": round(rule_state.counterflow_longest_opposite_sec, 3),
+            }
         diagnostics_payload["frame_coverage"] = {
             "advertised_frames": total_frames if total_frames > 0 else None,
             "decoded_frames": frame_number + 1,

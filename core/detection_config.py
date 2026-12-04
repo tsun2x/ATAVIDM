@@ -818,6 +818,7 @@ DEFAULT_RULE_PARAMETERS = {
     "truck_ban_classes": list(DEFAULT_TRUCK_BAN_CLASSES),
     "lane_flow_degrees": 90.0,        # allowed travel direction in active lane
     "flow_tolerance_degrees": 60.0,   # deviation from opposite dir = counterflow
+    "counterflow_persist_sec": 4.0,    # continuous travel against lane flow before review
     "min_direction_px": 40.0,         # min displacement before direction is valid
 }
 

@@ -217,11 +217,17 @@ class RuleEngineState:
     membership_hysteresis: MembershipHysteresis = field(default_factory=MembershipHysteresis)
     diagnostics: RuleDiagnostics = field(default_factory=RuleDiagnostics)
     capability: dict[str, RuleCapabilityStatus] = field(default_factory=dict)
+    counterflow_observations: dict[str, int] = field(default_factory=dict, init=False)
+    counterflow_longest_opposite_sec: float = field(default=0.0, init=False)
+
     track_expiry_sec: float = TRACK_EXPIRY_SEC
     rearm_clear_sec: float = REARM_CLEAR_SEC
     clock: Callable[[], float] | None = None  # optional injectable clock for tests
     # (violation_type, track_id, cleared_at_sec) produced when a fired episode re-arms
     recently_cleared: list[tuple[str, int, float]] = field(default_factory=list)
+
+    def record_counterflow_observation(self, reason: str) -> None:
+        self.counterflow_observations[reason] = self.counterflow_observations.get(reason, 0) + 1
 
     def _drop_expired_cargo_buffers(self, expired: list[int]) -> None:
         if not expired:
@@ -1487,6 +1493,7 @@ def check_counterflow(
                 flow_by_lane = {f.lane_id: f.degrees for f in rule_scene.lane_flows}
                 if lane.id not in flow_by_lane:
                     # Missing arrow → UNKNOWN/suppress
+                    state.record_counterflow_observation("missing_lane_flow")
                     state.note_condition(VIOLATION_COUNTERFLOW, track_id, False, ts)
                     state.persistence.pop(("counterflow", track_id), None)
                     continue
@@ -1497,6 +1504,15 @@ def check_counterflow(
                 lane_flow = legacy_flow
 
         if ambiguous or heading is None or lane_flow is None:
+            if ambiguous:
+                reason = "ambiguous_lane_flow"
+            elif not inside:
+                reason = "outside_lane"
+            elif lane_flow is None:
+                reason = "missing_lane_flow"
+            else:
+                reason = "heading_unavailable"
+            state.record_counterflow_observation(reason)
             state.note_condition(VIOLATION_COUNTERFLOW, track_id, False, ts)
             state.persistence.pop(("counterflow", track_id), None)
             continue
@@ -1507,7 +1523,15 @@ def check_counterflow(
             and angle_difference(float(heading), opposite) <= tolerance
         )
         tracker = state.tracker_for("counterflow", track_id)
-        if tracker.update(condition, ts, persist):
+        met_duration = tracker.update(condition, ts, persist)
+        if condition:
+            elapsed = tracker.elapsed(ts)
+            state.counterflow_longest_opposite_sec = max(state.counterflow_longest_opposite_sec, elapsed)
+            reason = "opposite_at_duration" if met_duration else "opposite_below_duration"
+        else:
+            reason = "outside_opposite_angle" if inside else "outside_lane"
+        state.record_counterflow_observation(reason)
+        if met_duration:
             score = score_from_persistence(
                 detection_confidence=float(det.get("confidence", 0)),
                 elapsed_sec=tracker.elapsed(ts),

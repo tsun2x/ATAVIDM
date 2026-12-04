@@ -22,6 +22,10 @@ def test_support_export_is_admin_only_and_excludes_private_data(client, monkeypa
         "class_counts_json": json.dumps({"truck": 2, "rtsp://password-secret": 1}),
         "diagnostics_json": json.dumps({"model_classes": ["person", "motorcycle", "password-secret"],
                                         "notes": ["password-secret"],
+                                        "counterflow": {"observations": {"outside_lane": 8,
+                                                                         "heading_unavailable": "password-secret",
+                                                                         "password-secret": 6},
+                                                        "longest_opposite_sec": 2.75},
                                         "frame_coverage": {"decoded_frames": 8, "inference_frames": 4,
                                                            "advertised_frames": "password-secret",
                                                            "private": "password-secret"}}),
@@ -47,6 +51,9 @@ def test_support_export_is_admin_only_and_excludes_private_data(client, monkeypa
     assert data["recent_processing_runs"][0]["class_counts"] == {"truck": 2}
     assert data["recent_processing_runs"][0]["frame_coverage"] == {"decoded_frames": 8, "inference_frames": 4}
     assert data["recent_processing_runs"][0]["model_classes"] == ["person", "motorcycle"]
+    assert data["recent_processing_runs"][0]["counterflow"] == {
+        "observations": {"outside_lane": 8}, "longest_opposite_sec": 2.75,
+    }
     assert any(event["action"] == "api_process_video" for event in data["recent_activity"])
     assert any(event["action"] == "review_queue" for event in data["recent_activity"])
     assert any(event["action"] == "api_camera_stream" and event.get("camera_id") == 2

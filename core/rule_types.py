@@ -94,6 +94,12 @@ class RuleCapabilityStatus:
         }
 
 
+COUNTERFLOW_OBSERVATION_KEYS = (
+    "outside_lane", "missing_lane_flow", "ambiguous_lane_flow", "heading_unavailable",
+    "outside_opposite_angle", "opposite_below_duration", "opposite_at_duration",
+)
+
+
 @dataclass
 class ProcessingDiagnostics:
     """Surfaced at processing-run start for UI/logs."""

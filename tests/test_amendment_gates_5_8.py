@@ -129,6 +129,10 @@ class TestPerLaneCounterflowGate5:
                 check_counterflow([veh], [], state, 1, params)
             )
         assert any(e.violation_type == VIOLATION_COUNTERFLOW for e in events)
+        assert state.counterflow_observations == {
+            "opposite_below_duration": 1, "opposite_at_duration": 2,
+        }
+        assert state.counterflow_longest_opposite_sec == 1.2
 
     def test_same_direction_does_not_trigger(self):
         scene = self._scene()

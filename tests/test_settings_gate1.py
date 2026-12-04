@@ -120,6 +120,19 @@ class TestRuleParameterValidation:
 
 
 class TestSettingsRouteGate1:
+    def test_counterflow_duration_default_saved_and_rendered(self, admin_client):
+        default = admin_client.get("/api/settings").get_json()["settings"]
+        assert default["counterflow_persist_sec"] == 4.0
+
+        response = admin_client.post("/api/settings", json={"counterflow_persist_sec": "2.0"})
+        assert response.status_code == 200
+        assert load_rule_parameters()["counterflow_persist_sec"] == 2.0
+        assert 'id="counterflowDuration" value="2.0"' in admin_client.get("/settings").get_data(as_text=True)
+
+        invalid = admin_client.post("/api/settings", json={"counterflow_persist_sec": 0})
+        assert invalid.status_code == 400
+        assert load_rule_parameters()["counterflow_persist_sec"] == 2.0
+
     def test_processing_capacity_is_admin_configurable_and_rejected_atomically(self, admin_client):
         html = admin_client.get("/settings").get_data(as_text=True)
         assert 'id="maxConcurrentVideoJobs"' in html

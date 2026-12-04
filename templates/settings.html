@@ -213,14 +213,19 @@
                     </div>
                 </div>
                 <div class="row g-2 mb-3">
-                    <div class="col-6">
+                    <div class="col-12 col-md-4">
                         <label class="form-label" for="laneFlow">Lane Flow Direction (°)</label>
                         <input type="number" class="form-control" id="laneFlow" value="{{ settings.lane_flow_degrees }}" min="0" max="359">
                         <small class="text-muted">0° = right, 90° = down (image coordinates)</small>
                     </div>
-                    <div class="col-6">
+                    <div class="col-6 col-md-4">
                         <label class="form-label" for="flowTolerance">Counterflow Tolerance (°)</label>
                         <input type="number" class="form-control" id="flowTolerance" value="{{ settings.flow_tolerance_degrees }}" min="10" max="90">
+                    </div>
+                    <div class="col-6 col-md-4">
+                        <label class="form-label" for="counterflowDuration">Counterflow Duration (s)</label>
+                        <input type="number" class="form-control" id="counterflowDuration" value="{{ settings.counterflow_persist_sec }}" min="1" step="any" aria-describedby="counterflowDurationHelp">
+                        <small id="counterflowDurationHelp" class="text-muted">Time a vehicle must travel against lane flow before review.</small>
                     </div>
                 </div>
                 <hr class="my-4">

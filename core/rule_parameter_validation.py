@@ -26,6 +26,7 @@ RULE_PARAMETER_BOUNDS: dict[str, dict[str, float]] = {
     "crossing_block_sec": {"min": 1.0},
     "lane_flow_degrees": {"min": 0.0, "max": 359.0},
     "flow_tolerance_degrees": {"min": 10.0, "max": 90.0},
+    "counterflow_persist_sec": {"min": 1.0},
 }
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")

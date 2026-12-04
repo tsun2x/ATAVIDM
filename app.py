@@ -133,6 +133,21 @@ def api_support_diagnostics():
                     for key in ("advertised_frames", "decoded_frames", "inference_frames")
                     if type(coverage.get(key)) is int and 0 <= coverage[key] <= 2**53 - 1
                 }
+            counterflow = diagnostics.get("counterflow")
+            if isinstance(counterflow, dict):
+                from core.rule_types import COUNTERFLOW_OBSERVATION_KEYS
+
+                counts = counterflow.get("observations")
+                longest = counterflow.get("longest_opposite_sec")
+                run["counterflow"] = {
+                    "observations": {
+                        key: counts[key] for key in COUNTERFLOW_OBSERVATION_KEYS
+                        if isinstance(counts, dict) and type(counts.get(key)) is int
+                        and 0 <= counts[key] <= 2**53 - 1
+                    },
+                    "longest_opposite_sec": longest
+                    if type(longest) in (int, float) and 0 <= longest <= 10**9 else None,
+                }
             classes = diagnostics.get("model_classes")
             run["model_classes"] = [c for c in classes if isinstance(c, str) and c in allowed_classes][:30] if isinstance(classes, list) else None
             capabilities = diagnostics.get("rule_capabilities")
@@ -411,13 +426,28 @@ def _record_evidence_url(record_id: int, kind: str, *, review: bool = False) -> 
     return url_for(endpoint, record_id=record_id, kind=kind)
 
 
-def _raw_scene_url(record_id: int, stored_path: str | None, *, review: bool = False) -> str | None:
-    if not stored_path:
-        return None
+def _raw_scene_path(row: dict[str, Any]) -> Path | None:
     from core.evidence import raw_scene_sidecar_path
 
-    path = _private_file_path(stored_path, [config.EVIDENCE_FOLDER])
-    if path is None or raw_scene_sidecar_path(path) is None:
+    path = _private_file_path(row.get("evidence_path"), [config.EVIDENCE_FOLDER])
+    if path is None:
+        return None
+    raw_path = raw_scene_sidecar_path(path)
+    if raw_path is not None:
+        return raw_path
+
+    # Motorcycle detail handoffs reference the original source still directly.
+    # The detail writer gives it a different name from overlays and crops.
+    detail_root = (Path(config.BASE_DIR) / config.EVIDENCE_FOLDER / "detail").resolve()
+    if (re.search(r"\[motorcycle_detail_candidate:[0-9]+\]", row.get("reason_log") or "")
+            and path.is_relative_to(detail_root)
+            and re.fullmatch(r"scene_f[0-9]+\.jpg", path.name)):
+        return path
+    return None
+
+
+def _raw_scene_url(record_id: int, row: dict[str, Any], *, review: bool = False) -> str | None:
+    if _raw_scene_path(row) is None:
         return None
     endpoint = "api_review_evidence" if review else "api_violation_evidence"
     return url_for(endpoint, record_id=record_id, kind="raw-scene")
@@ -588,7 +618,7 @@ def _violation_to_ui(row: dict, videos: dict[int, dict]) -> dict:
         "condition": (video or {}).get("condition") or "—",
         "vehicle_class": row.get("vehicle_class") or "—",
         "evidence_url": _record_evidence_url(vid, "scene") if row.get("evidence_path") else None,
-        "raw_evidence_url": _raw_scene_url(vid, row.get("evidence_path")),
+        "raw_evidence_url": _raw_scene_url(vid, row),
         "preferred_evidence_url": _preferred_scene_url(vid, row.get("evidence_sequence_dir")),
         "preferred_evidence_reason": _preferred_scene_reason(row.get("evidence_sequence_dir")),
         "vehicle_evidence_url": _record_evidence_url(vid, "vehicle") if row.get("vehicle_evidence_path") else None,
@@ -686,7 +716,7 @@ def _review_to_ui(
         "frame_number": row.get("frame_number"),
         "vehicle_class": row.get("vehicle_class") or "—",
         "evidence_url": _record_evidence_url(row["id"], "scene", review=True) if row.get("evidence_path") else None,
-        "raw_evidence_url": _raw_scene_url(row["id"], row.get("evidence_path"), review=True),
+        "raw_evidence_url": _raw_scene_url(row["id"], row, review=True),
         "preferred_evidence_url": _preferred_scene_url(row["id"], row.get("evidence_sequence_dir"), review=True),
         "preferred_evidence_reason": _preferred_scene_reason(row.get("evidence_sequence_dir")),
         "vehicle_evidence_url": _record_evidence_url(row["id"], "vehicle", review=True) if row.get("vehicle_evidence_path") else None,
@@ -1260,10 +1290,7 @@ def api_violation_evidence(record_id: int, kind: str):
             return jsonify({"success": False, "error": "Preferred event frame is unavailable."}), 404
         return _evidence_media_response(str(path))
     if kind == "raw-scene":
-        from core.evidence import raw_scene_sidecar_path
-
-        path = _private_file_path(row.get("evidence_path"), [config.EVIDENCE_FOLDER])
-        raw_path = raw_scene_sidecar_path(path) if path else None
+        raw_path = _raw_scene_path(row)
         if raw_path is None:
             return jsonify({"success": False, "error": "Raw scene evidence is unavailable."}), 404
         return _evidence_media_response(str(raw_path))
@@ -1291,10 +1318,7 @@ def api_review_evidence(record_id: int, kind: str):
             return jsonify({"success": False, "error": "Preferred event frame is unavailable."}), 404
         return _evidence_media_response(str(path))
     if kind == "raw-scene":
-        from core.evidence import raw_scene_sidecar_path
-
-        path = _private_file_path(row.get("evidence_path"), [config.EVIDENCE_FOLDER])
-        raw_path = raw_scene_sidecar_path(path) if path else None
+        raw_path = _raw_scene_path(row)
         if raw_path is None:
             return jsonify({"success": False, "error": "Raw scene evidence is unavailable."}), 404
         return _evidence_media_response(str(raw_path))

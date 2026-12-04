@@ -70,7 +70,16 @@
         const notes = card.querySelector("textarea");
         const outcome = button.dataset.pickupOutcome;
         const sending = button.hasAttribute("data-pickup-send");
-        if (sending && !window.confirm("Send these images and notes to Violation Review as a pending item?")) return;
+        const notPickup = button.hasAttribute("data-pickup-not-a-pickup");
+        if (sending && !window.confirm("Can you verify that this vehicle is a pickup and the person is in its cargo bed? Confirm to send it to Violation Review.")) return;
+        const reviewerNotes = notes?.value.trim() || "";
+        const decisionNotes = notPickup
+            ? ["Vehicle is not a pickup.", reviewerNotes].filter(Boolean).join(" ")
+            : reviewerNotes;
+        if (decisionNotes.length > 2000) {
+            if (status) status.textContent = "Shorten the notes before saving this outcome.";
+            return;
+        }
         const actions = card.querySelectorAll("[data-pickup-outcome], [data-pickup-send]");
         actions.forEach((action) => { action.disabled = true; });
         if (status) status.textContent = sending ? "Sending evidence…" : "Saving review outcome…";
@@ -85,7 +94,7 @@
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     ...decision,
-                    notes: notes ? notes.value : "",
+                    notes: decisionNotes,
                     expected_outcome: expectedOutcome
                 })
             });
@@ -99,6 +108,8 @@
             if (badge) badge.textContent = result.outcome;
             if (sending) {
                 card.dataset.sent = "true";
+                const rejectVehicle = card.querySelector("[data-pickup-not-a-pickup]");
+                if (rejectVehicle) rejectVehicle.hidden = true;
                 card.querySelector("[data-handoff]").hidden = false;
                 const reference = "RQ-" + String(result.review_id).padStart(5, "0");
                 card.querySelector("[data-handoff-reference]").textContent =

@@ -364,7 +364,18 @@ def test_multiple_motorcycle_proposals_are_independent_and_no_violation_is_exclu
     assert all(test_db.get_review_item(rid)["status"] == "pending" for rid in review_ids)
     clip, = {test_db.get_review_item(rid)["evidence_clip_path"] for rid in review_ids}
     assert clip, "Motorcycle proposals must carry a short evidence clip"
+    queue = detail_enforcer.get("/api/review-queue").json["items"]
+    items = {item["id"]: item for item in queue}
+    source_still = Path(frames[0]["scene_path"]).read_bytes()
     for review_id in review_ids:
+        raw_url = items[review_id]["raw_evidence_url"]
+        assert raw_url.endswith("/evidence/raw-scene")
+        raw = detail_enforcer.get(raw_url)
+        try:
+            assert raw.status_code == 200
+            assert raw.data == source_still
+        finally:
+            raw.close()
         response = detail_enforcer.get(f"/api/review-queue/{review_id}/evidence/clip")
         try:
             assert response.status_code == 200

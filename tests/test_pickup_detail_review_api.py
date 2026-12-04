@@ -76,6 +76,7 @@ def test_enforcer_page_and_api_show_review_lead(pickup_candidate):
     assert page.status_code == 200
     assert b"Evidence leads only" in page.data
     assert b"Cargo area visible: unknown" in page.data
+    assert b"Not a pickup" in page.data
     result = client.get("/api/pickup-detail-review").get_json()
     assert result["total"] == 1
     assert result["items"][0]["id"] == candidate_id

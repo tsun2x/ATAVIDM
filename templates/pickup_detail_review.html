@@ -94,6 +94,8 @@
                 {% for state in ('reviewed', 'uncertain', 'dismissed') %}
                 <button type="button" class="btn btn-sm {% if state == 'reviewed' %}btn-primary{% else %}btn-outline-secondary{% endif %}" data-pickup-outcome="{{ state }}">{{ state|capitalize }}</button>
                 {% endfor %}
+                <button type="button" class="btn btn-sm btn-outline-danger" data-pickup-outcome="dismissed"
+                        data-pickup-not-a-pickup {% if item.sent_to_review %}hidden{% endif %}>Not a pickup</button>
                 {% if item.violation_review_url and item.processing_run_id %}
                 <button type="button" class="btn btn-sm btn-outline-primary" data-pickup-send
                         {% if not item.can_send %}hidden{% endif %}>Send to Violation Review</button>
