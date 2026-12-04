@@ -904,6 +904,58 @@ class TestAnnotationResultInvalidation:
 
 
 class TestAnnotatedBrowserFormat:
+    def test_writer_prefers_playable_h264_with_available_ffmpeg(self, tmp_path, monkeypatch):
+        import shutil
+        import subprocess
+        import config
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg or "libx264" not in subprocess.check_output(
+            [ffmpeg, "-hide_banner", "-encoders"], text=True, timeout=10
+        ):
+            pytest.skip("This host does not have FFmpeg with libx264")
+        monkeypatch.setattr(config, "ANNOTATED_FOLDER", str(tmp_path / "ann"))
+        writer = AnnotatedVideoWriter(78, width=161, height=121, fps=7.5)
+        try:
+            for step in range(6):
+                writer.write(np.full((121, 161, 3), 20 * step, dtype=np.uint8))
+            output = writer.finalize()
+        finally:
+            writer.close()
+        assert output.name == "annotated.mp4"
+        assert b"ftyp" in output.read_bytes()[:64]
+        assert list(output.parent.glob("annotated.partial.*")) == []
+        capture = cv2.VideoCapture(str(output))
+        try:
+            assert capture.isOpened()
+            assert capture.get(cv2.CAP_PROP_FPS) == pytest.approx(7.5)
+            assert capture.get(cv2.CAP_PROP_FRAME_COUNT) == 6
+            assert capture.set(cv2.CAP_PROP_POS_FRAMES, 4)
+            ok, frame = capture.read()
+            assert ok and frame.shape[:2] == (122, 162)
+            assert frame[:121, :161].mean() == pytest.approx(80, abs=4)
+        finally:
+            capture.release()
+
+    @pytest.mark.parametrize("ffmpeg_exists", [False, True])
+    def test_writer_uses_webm_without_working_h264(self, tmp_path, monkeypatch, ffmpeg_exists):
+        import shutil
+        import subprocess
+        import config
+
+        monkeypatch.setattr(shutil, "which", lambda _name: "ffmpeg-without-libx264" if ffmpeg_exists else None)
+        if ffmpeg_exists:
+            monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 1))
+        monkeypatch.setattr(config, "ANNOTATED_FOLDER", str(tmp_path / "ann"))
+        writer = AnnotatedVideoWriter(79, width=160, height=120, fps=5.0)
+        try:
+            writer.write(np.zeros((120, 160, 3), dtype=np.uint8))
+            output = writer.finalize()
+        finally:
+            writer.close()
+        assert output.name == "annotated.webm"
+        assert output.read_bytes()[:4] == b"\x1a\x45\xdf\xa3"
+
     def test_writer_publishes_webm_not_avi_as_mp4(self, tmp_path, monkeypatch):
         import config
         from core.annotated_writer import mime_for_annotated_path, download_name_for_annotated
@@ -926,7 +978,13 @@ class TestAnnotatedBrowserFormat:
         assert name.endswith(out.suffix.lower())
         assert not name.endswith('.mp4') or out.suffix.lower() == '.mp4'
 
-    def test_annotated_route_mime_and_range(self, enforcer_client, test_db, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(("suffix", "mime", "header"), [
+        ("webm", "video/webm", b"\x1a\x45\xdf\xa3"),
+        ("mp4", "video/mp4", b"\x00\x00\x00\x18ftyp"),
+    ])
+    def test_annotated_route_mime_and_range(
+        self, enforcer_client, test_db, tmp_path, monkeypatch, suffix, mime, header,
+    ):
         import config
 
         monkeypatch.setattr(config, 'ANNOTATED_FOLDER', str(tmp_path / 'ann'))
@@ -934,20 +992,20 @@ class TestAnnotatedBrowserFormat:
         run = test_db.create_processing_run(vid, '[]')
         out_dir = tmp_path / 'ann' / f'run_{run}'
         out_dir.mkdir(parents=True)
-        webm = out_dir / 'annotated.webm'
-        webm.write_bytes(b'\x1a\x45\xdf\xa3' + b'\x00' * 200)
+        playback = out_dir / f"annotated.{suffix}"
+        playback.write_bytes(header + b"\x00" * 200)
         test_db.finish_processing_run(
             run, status='completed',
-            progress={'annotated_video_path': str(webm), 'annotated_video_ready': True},
+            progress={'annotated_video_path': str(playback), 'annotated_video_ready': True},
         )
         resp = enforcer_client.get(
             f'/api/videos/{vid}/annotated/{run}',
             headers={'Range': 'bytes=0-9'},
         )
         assert resp.status_code == 206
-        assert 'webm' in (resp.headers.get('Content-Type') or '')
+        assert resp.mimetype == mime
         assert 'annotated_run' in (resp.headers.get('Content-Disposition') or '')
-        assert '.webm' in (resp.headers.get('Content-Disposition') or '')
+        assert f".{suffix}" in (resp.headers.get('Content-Disposition') or '')
 
 
 class TestRunAttribution:

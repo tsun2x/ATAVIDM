@@ -810,7 +810,13 @@ def process_video(
                 preferred_event_keys=active_sustained_event_keys(rule_state, timestamp_sec),
             )
             if writer is not None:
-                writer.write(annotated)
+                try:
+                    writer.write(annotated)
+                except (AnnotatedWriterError, cv2.error, OSError):
+                    logger.warning("Annotated playback writer stopped for run %s", run_id_for_writer, exc_info=True)
+                    writer.abort()
+                    writer = None
+                    diagnostics.notes.append("Annotated playback unavailable: the video encoder stopped during writing.")
 
             # Gate JPEG encode on active viewers + wall-clock display rate.
             # Inference and annotated writer are not throttled.
@@ -836,6 +842,9 @@ def process_video(
                     crossing_counts=crossing_counter.by_class,
                 )
             _legacy_progress(frames_done, total_frames or frames_done)
+
+        if frames_done == 0:
+            raise ProcessVideoError("No frames could be decoded from the video.", progress_snapshot=_snap())
 
         diagnostics_payload = diagnostics.as_dict()
         if rule_state.counterflow_observations:
@@ -880,14 +889,13 @@ def process_video(
                 final = writer.finalize()
                 annotated_path = str(final)
                 annotated_ready = True
-            except AnnotatedWriterError as exc:
+            except (AnnotatedWriterError, cv2.error, OSError):
+                logger.warning("Annotated playback could not finalize for run %s", run_id_for_writer, exc_info=True)
                 writer.abort()
-                raise ProcessVideoError(
-                    str(exc),
-                    diagnostics_json=diagnostics_json,
-                    geometry_snapshot_json=geometry_snapshot_json,
-                    progress_snapshot=_snap(),
-                ) from exc
+                diagnostics_payload["notes"].append(
+                    "Annotated playback unavailable: the video encoder could not finalize the file."
+                )
+                diagnostics_json = json.dumps(diagnostics_payload)
 
         # Finalize motorcycle detail candidates (bounded, run-scoped evidence).
         # Observations are produced later by a separate queued scan; nothing here

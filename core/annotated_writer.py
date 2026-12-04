@@ -1,11 +1,8 @@
 """Incremental annotated video writer with temp → finalize semantics.
 
-Produces browser-playable output using codecs already available via OpenCV's
-bundled FFmpeg build. Prefer VP8/VP9 WebM (Chrome/Edge native). Never publish
-AVI relabeled as MP4. Never publish partial/failed output.
-
-Dependency decision: do NOT install FFmpeg CLI, OpenH264 DLL, or new Python
-packages. Use OpenCV-bundled encoders only; WebM/VP8 is the primary path.
+Prefer CPU H.264 MP4 when the host already has a working FFmpeg/libx264.
+Otherwise use the existing OpenCV encoders, beginning with VP8 WebM.
+Only a finalized, playable file is published.
 """
 
 from __future__ import annotations
@@ -13,6 +10,9 @@ from __future__ import annotations
 import logging
 import mimetypes
 import os
+import shutil
+import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -27,8 +27,7 @@ class AnnotatedWriterError(RuntimeError):
     """Raised when the annotated output cannot be created or finalized."""
 
 
-# Codec preference: browser-native WebM first. H.264 only if WebM unavailable
-# AND the writer actually opens (OpenH264 may be missing on Windows).
+# OpenCV fallback keeps the original codec order.
 _CODEC_CANDIDATES: tuple[tuple[str, str, str, str], ...] = (
     # fourcc, temp name, final name, mime
     ("VP80", "annotated.partial.webm", "annotated.webm", "video/webm"),
@@ -77,17 +76,74 @@ def download_name_for_annotated(
 
 def _looks_like_webm(path: Path) -> bool:
     try:
-        return path.read_bytes()[:4] == b"\x1a\x45\xdf\xa3"
+        with path.open("rb") as stream:
+            return stream.read(4) == b"\x1a\x45\xdf\xa3"
     except OSError:
         return False
 
 
 def _looks_like_mp4(path: Path) -> bool:
     try:
-        header = path.read_bytes()[:64]
+        with path.open("rb") as stream:
+            header = stream.read(64)
     except OSError:
         return False
     return b"ftyp" in header
+
+
+_HIDDEN_PROCESS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+@lru_cache(maxsize=4)
+def _can_encode_h264(ffmpeg: str) -> bool:
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i",
+             "color=s=16x16", "-frames:v", "1", "-c:v", "libx264", "-f", "null", "-"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=8, creationflags=_HIDDEN_PROCESS,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+class _FFmpegH264Writer:
+    def __init__(self, ffmpeg: str, path: Path, width: int, height: int, fps: float) -> None:
+        filters = ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"] if width % 2 or height % 2 else []
+        self._process = subprocess.Popen(
+            [ffmpeg, "-loglevel", "error", "-nostdin", "-f", "rawvideo", "-pix_fmt", "bgr24",
+             "-video_size", f"{width}x{height}", "-framerate", str(fps), "-i", "pipe:0", "-an",
+             *filters, "-c:v", "libx264", "-preset", "veryfast", "-crf", "14",
+             "-g", str(max(1, round(2 * fps))), "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+             "-y", str(path)],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=_HIDDEN_PROCESS,
+        )
+
+    def write(self, frame: Any) -> None:
+        pixels = memoryview(frame)
+        try:
+            self._process.stdin.write(pixels.cast("B") if pixels.c_contiguous else pixels.tobytes())
+        except OSError as exc:
+            raise AnnotatedWriterError("FFmpeg stopped accepting annotated frames") from exc
+
+    def release(self) -> None:
+        try:
+            self._process.stdin.close()
+            if self._process.wait(timeout=60) != 0:
+                raise AnnotatedWriterError("FFmpeg failed to finalize annotated playback")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AnnotatedWriterError("FFmpeg could not finish annotated playback") from exc
+
+    def abort(self) -> None:
+        if self._process.poll() is None:
+            self._process.kill()
+        try:
+            self._process.stdin.close()
+        except OSError:
+            pass
+        self._process.wait(timeout=5)
 
 
 class AnnotatedVideoWriter:
@@ -110,7 +166,7 @@ class AnnotatedVideoWriter:
         self.frames_written = 0
         self._finalized = False
         self._aborted = False
-        self._writer: cv2.VideoWriter | None = None
+        self._writer: cv2.VideoWriter | _FFmpegH264Writer | None = None
         self.codec: str | None = None
         self.mime_type: str = "video/webm"
         self.container: str = "webm"
@@ -126,7 +182,27 @@ class AnnotatedVideoWriter:
             except OSError:
                 pass
 
-        last_error = None
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg and _can_encode_h264(ffmpeg):
+            candidate = out_dir / "annotated.partial.mp4"
+            try:
+                self._writer = _FFmpegH264Writer(ffmpeg, candidate, self.width, self.height, self.fps)
+            except OSError:
+                logger.info("FFmpeg could not start for run %s; using OpenCV", self.run_id)
+            else:
+                self._set_output(candidate, "annotated.mp4", "libx264", "video/mp4")
+        if self._writer is None:
+            self._open_opencv(out_dir)
+
+    def _set_output(self, temp_path: Path, final_name: str, codec: str, mime: str) -> None:
+        self.temp_path = temp_path
+        self.final_path = temp_path.with_name(final_name)
+        self.codec = codec
+        self.mime_type = mime
+        self.container = self.final_path.suffix.lstrip(".")
+        logger.info("Annotated writer opened run=%s codec=%s container=%s", self.run_id, codec, self.container)
+
+    def _open_opencv(self, out_dir: Path) -> None:
         for codec, temp_name, final_name, mime in _CODEC_CANDIDATES:
             candidate = out_dir / temp_name
             if candidate.exists():
@@ -142,35 +218,19 @@ class AnnotatedVideoWriter:
                 (self.width, self.height),
             )
             if writer.isOpened():
-                self.temp_path = candidate
-                self.final_path = out_dir / final_name
                 self._writer = writer
-                self.codec = codec
-                self.mime_type = mime
-                self.container = Path(final_name).suffix.lstrip(".")
-                break
+                self._set_output(candidate, final_name, codec, mime)
+                return
             writer.release()
-            last_error = codec
             try:
                 if candidate.exists():
                     candidate.unlink()
             except OSError:
                 pass
 
-        if self._writer is None:
-            raise AnnotatedWriterError(
-                f"Failed to open browser-compatible VideoWriter for run {run_id} "
-                f"({self.width}x{self.height} @ {self.fps:.3f} fps; "
-                f"tried {[c[0] for c in _CODEC_CANDIDATES]}). "
-                "Install OpenH264 only with owner approval if H.264 MP4 is required."
-                + (f" last={last_error}" if last_error else "")
-            )
-        logger.info(
-            "Annotated writer opened run=%s codec=%s container=%s mime=%s",
-            run_id,
-            self.codec,
-            self.container,
-            self.mime_type,
+        raise AnnotatedWriterError(
+            f"Failed to open a browser-compatible annotated writer for run {self.run_id} "
+            f"({self.width}x{self.height} @ {self.fps:.3f} fps)"
         )
 
     def write(self, frame: Any) -> None:
@@ -181,7 +241,18 @@ class AnnotatedVideoWriter:
         h, w = frame.shape[:2]
         if w != self.width or h != self.height:
             frame = cv2.resize(frame, (self.width, self.height))
-        self._writer.write(frame)
+        try:
+            self._writer.write(frame)
+        except AnnotatedWriterError:
+            if not isinstance(self._writer, _FFmpegH264Writer) or self.frames_written:
+                raise
+            # An encoder that fails before writing a frame can be replaced
+            # without dropping anything from the annotated video.
+            logger.info("FFmpeg rejected the first frame for run %s; using OpenCV", self.run_id)
+            self.abort()
+            self._aborted = False
+            self._open_opencv(self.temp_path.parent)
+            self._writer.write(frame)
         self.frames_written += 1
 
     def finalize(self) -> Path:
@@ -227,12 +298,10 @@ class AnnotatedVideoWriter:
         finally:
             probe.release()
 
-        if self.final_path.exists():
-            try:
-                self.final_path.unlink()
-            except OSError as exc:
-                raise AnnotatedWriterError(f"Cannot replace existing artifact: {exc}") from exc
-        os.replace(str(self.temp_path), str(self.final_path))
+        try:
+            os.replace(self.temp_path, self.final_path)
+        except OSError as exc:
+            raise AnnotatedWriterError("Cannot publish annotated playback") from exc
         self._finalized = True
         logger.info(
             "Annotated finalized run=%s path=%s frames=%s fps=%.3f probe_fps=%.3f",
@@ -249,7 +318,10 @@ class AnnotatedVideoWriter:
         self._aborted = True
         if self._writer is not None:
             try:
-                self._writer.release()
+                if isinstance(self._writer, _FFmpegH264Writer):
+                    self._writer.abort()
+                else:
+                    self._writer.release()
             except Exception:
                 logger.exception("Error releasing annotated VideoWriter for run %s", self.run_id)
             self._writer = None

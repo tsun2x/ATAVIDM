@@ -602,17 +602,33 @@ class TestTemporalEvidenceProcessVideoLifecycle:
             finalized = buf.finalize_all(12.0)
             assert finalized and finalized[0].review_id == 42
 
+    @pytest.mark.parametrize("playback_failure", [None, "write", "finalize"])
     def test_process_video_writes_clip_back_to_review_row(
-        self, test_db, tmp_path, monkeypatch
+        self, test_db, tmp_path, monkeypatch, playback_failure
     ):
         from core.violation_engine import ViolationEvent
         from core.rule_confidence import score_from_persistence
         from core.detection_config import VIOLATION_PERSISTENCE_SEC
+        from core.annotated_writer import AnnotatedVideoWriter, AnnotatedWriterError
 
         video_path = tmp_path / "scene.mp4"
         _write_tiny_mp4(video_path, frames=50, fps=10.0)
         monkeypatch.setattr("core.temporal_evidence.EVIDENCE_FOLDER", str(tmp_path / "evidence"))
         monkeypatch.setattr("core.evidence.EVIDENCE_FOLDER", str(tmp_path / "evidence"))
+        monkeypatch.setattr("config.ANNOTATED_FOLDER", str(tmp_path / "annotated"))
+
+        class InterruptedWriter(AnnotatedVideoWriter):
+            def write(self, frame):
+                if playback_failure == "write" and self.frames_written == 2:
+                    raise AnnotatedWriterError("Encoder interrupted")
+                super().write(frame)
+
+            def finalize(self):
+                if playback_failure == "finalize":
+                    raise AnnotatedWriterError("Encoder interrupted")
+                return super().finalize()
+
+        monkeypatch.setattr("core.video_processor.AnnotatedVideoWriter", InterruptedWriter)
 
         vid = test_db.insert_video(
             filename="scene.mp4",
@@ -684,6 +700,11 @@ class TestTemporalEvidenceProcessVideoLifecycle:
         assert result.diagnostics_json is not None
         assert result.geometry_snapshot_json is not None
         assert len(result.events) == 1
+        assert result.annotated_video_ready is (playback_failure is None)
+        if playback_failure:
+            assert result.annotated_video_path is None
+            assert "Annotated playback unavailable" in result.diagnostics_json
+            assert not list((tmp_path / "annotated").rglob("annotated.*"))
 
         reviews, total = test_db.list_review_queue(status="pending", page=1, per_page=50)
         assert total == 1
