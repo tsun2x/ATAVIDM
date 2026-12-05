@@ -152,8 +152,13 @@ def _weights_path() -> str:
 
         configured = str(getattr(config, "PICKUP_PERSON_WEIGHTS", "") or "").strip()
     except Exception:  # pragma: no cover - configuration import is expected
-        configured = ""
-    return configured or PRETRAINED_WEIGHTS
+        return PRETRAINED_WEIGHTS
+    if not configured or configured == PRETRAINED_WEIGHTS:
+        return PRETRAINED_WEIGHTS
+    path = Path(configured)
+    if path.is_absolute() or path.is_file():
+        return str(path)
+    return str(Path(config.BASE_DIR) / path)
 
 
 class PickupPersonCropScanner:

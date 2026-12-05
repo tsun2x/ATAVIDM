@@ -204,8 +204,9 @@
                         <input type="number" class="form-control" id="obstructionDwell" value="{{ settings.obstruction_dwell_sec }}" min="1" step="0.5">
                     </div>
                     <div class="col-4" id="param-loading-dwell">
-                        <label class="form-label" for="loadingDwell">Loading Zone (s)</label>
-                        <input type="number" class="form-control" id="loadingDwell" value="{{ settings.loading_dwell_sec }}" min="1" step="0.5">
+                        <label class="form-label" for="loadingDwell">Loading Dwell Duration (s)</label>
+                        <input type="number" class="form-control" id="loadingDwell" value="{{ settings.loading_dwell_sec }}" min="1" step="0.5" aria-describedby="loadingDwellHelp">
+                        <small id="loadingDwellHelp" class="text-muted">For Illegal Terminal, draw a No Loading/Unloading Zone and a Boarding/alighting activity region on the scene.</small>
                     </div>
                     <div class="col-4" id="param-crossing-block">
                         <label class="form-label" for="crossingBlock">Crossing Block (s)</label>
@@ -225,7 +226,7 @@
                     <div class="col-6 col-md-4">
                         <label class="form-label" for="counterflowDuration">Counterflow Duration (s)</label>
                         <input type="number" class="form-control" id="counterflowDuration" value="{{ settings.counterflow_persist_sec }}" min="1" step="any" aria-describedby="counterflowDurationHelp">
-                        <small id="counterflowDurationHelp" class="text-muted">Time a vehicle must travel against lane flow before review.</small>
+                        <small id="counterflowDurationHelp" class="text-muted">Minimum continuous travel against the annotated lane flow. Saved changes apply to new processing runs.</small>
                     </div>
                 </div>
                 <hr class="my-4">

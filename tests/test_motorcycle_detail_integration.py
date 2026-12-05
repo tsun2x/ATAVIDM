@@ -178,13 +178,25 @@ class TestPipelineIntegration:
     def test_main_detector_tracks_create_separate_pickup_review_lead(
         self, test_db, tmp_path, monkeypatch, pipeline
     ):
+        monkeypatch.setattr("config.PICKUP_PERSON_ENABLED", False)
         video_id, result = _run(
             test_db, tmp_path, monkeypatch, _PickupPersonDetector(),
             video_name="pickup-review.mp4", frames=80,
-            enabled_violations=("Unauthorized Passenger in Applicable Truck/Pickup Cargo Area",),
+            enabled_violations=(
+                "Unauthorized Passenger in Applicable Truck/Pickup Cargo Area",
+                "Counterflow",
+                "Illegal Terminal",
+            ),
         )
         assert result.pickup_detail_candidates == 1
         assert result.violation_candidates == 0
+        diagnostics = json.loads(result.diagnostics_json)
+        assert diagnostics["pickup_person_scan"]["enabled"] is False
+        assert diagnostics["pickup_person_scan"]["collector"]["persisted"] == 1
+        assert diagnostics["counterflow"]["required_duration_sec"] == 4.0
+        assert diagnostics["illegal_terminal_scene"] == {
+            "has_no_loading_zone": False, "has_activity_region": False,
+        }
         rows, total = test_db.list_pickup_detail_candidates(video_id=video_id)
         assert total == 1
         assert rows[0]["pickup_track_id"] == 10

@@ -21,7 +21,12 @@ from typing import Any, Callable
 import cv2
 
 from core.annotated_writer import AnnotatedVideoWriter, AnnotatedWriterError
-from core.detection_config import DEFAULT_RULE_PARAMETERS, confidence_band
+from core.detection_config import (
+    DEFAULT_RULE_PARAMETERS,
+    VIOLATION_COUNTERFLOW,
+    VIOLATION_ILLEGAL_TERMINAL,
+    confidence_band,
+)
 from core.detector import (
     Detector,
     DetectorError,
@@ -847,10 +852,16 @@ def process_video(
             raise ProcessVideoError("No frames could be decoded from the video.", progress_snapshot=_snap())
 
         diagnostics_payload = diagnostics.as_dict()
-        if rule_state.counterflow_observations:
+        if VIOLATION_COUNTERFLOW in enabled_violations:
             diagnostics_payload["counterflow"] = {
                 "observations": dict(rule_state.counterflow_observations),
                 "longest_opposite_sec": round(rule_state.counterflow_longest_opposite_sec, 3),
+                "required_duration_sec": params["counterflow_persist_sec"],
+            }
+        if VIOLATION_ILLEGAL_TERMINAL in enabled_violations:
+            diagnostics_payload["illegal_terminal_scene"] = {
+                "has_no_loading_zone": bool(ctx["zones"].get("loading_unloading")),
+                "has_activity_region": bool(ctx["scene"].activity_regions),
             }
         diagnostics_payload["frame_coverage"] = {
             "advertised_frames": total_frames if total_frames > 0 else None,
@@ -912,31 +923,28 @@ def process_video(
                 detail_summary,
             )
 
-        pickup_detail_summary: dict[str, Any] = {}
+        pickup_detail_summary = pickup_detail_collector.summary()
         if pickup_detail_collector.enabled:
-            persisted = pickup_detail_collector.persist()
-            pickup_detail_summary = pickup_detail_collector.summary()
-            pickup_detail_summary["persisted"] = persisted
+            pickup_detail_summary["persisted"] = pickup_detail_collector.persist()
             logger.info(
                 "pickup detail review leads persisted for run %s: %s",
                 run_id_int,
                 pickup_detail_summary,
             )
+        scanner_summary = pickup_person_scanner.summary()
+        diagnostics_payload["pickup_person_scan"] = {
+            **scanner_summary,
+            "collector": pickup_detail_summary,
+        }
         if pickup_person_scanner.enabled:
             try:
-                pickup_scan_diagnostics = {
-                    **pickup_person_scanner.summary(),
-                    "collector": pickup_detail_summary,
-                    "scan_log_path": save_pickup_detail_scan_log(
-                        pickup_detail_collector.run_key,
-                        pickup_person_scanner.scan_log_rows(),
-                    ),
-                }
-                diagnostics_payload = json.loads(diagnostics_json)
-                diagnostics_payload["pickup_person_scan"] = pickup_scan_diagnostics
-                diagnostics_json = json.dumps(diagnostics_payload)
+                diagnostics_payload["pickup_person_scan"]["scan_log_path"] = save_pickup_detail_scan_log(
+                    pickup_detail_collector.run_key,
+                    pickup_person_scanner.scan_log_rows(),
+                )
             except Exception:  # noqa: BLE001 - diagnostics must not fail a run
                 logger.exception("pickup person scan diagnostics unavailable for run %s", run_id_int)
+        diagnostics_json = json.dumps(diagnostics_payload)
 
         if not defer_video_status:
             db.mark_video_processed(video_id)

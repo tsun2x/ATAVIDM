@@ -16,6 +16,7 @@ def test_support_export_is_admin_only_and_excludes_private_data(client, monkeypa
     settings = client.get("/settings")
     assert settings.status_code == 200
     assert b"Download diagnostics" in settings.data
+    assert b"No Loading/Unloading Zone and a Boarding/alighting activity region" in settings.data
     assert client.get("/review-queue").status_code == 200
     monkeypatch.setattr(application.db, "support_processing_summary", lambda: [{
         "id": 7, "video_id": 4, "status": "completed", "stage": "password-secret",
@@ -25,7 +26,20 @@ def test_support_export_is_admin_only_and_excludes_private_data(client, monkeypa
                                         "counterflow": {"observations": {"outside_lane": 8,
                                                                          "heading_unavailable": "password-secret",
                                                                          "password-secret": 6},
-                                                        "longest_opposite_sec": 2.75},
+                                                        "longest_opposite_sec": 2.75,
+                                                        "required_duration_sec": 4.0},
+                                        "illegal_terminal_scene": {"has_no_loading_zone": True,
+                                                                   "has_activity_region": False,
+                                                                   "private": "password-secret"},
+                                        "pickup_person_scan": {
+                                            "enabled": True, "loaded": False,
+                                            "disabled_reason": "password-secret",
+                                            "weights": "password-secret",
+                                            "counters": {"frames_scanned": 8, "crops_scanned": 11,
+                                                         "decision_kept": 3, "password-secret": 1},
+                                            "collector": {"enabled": True, "candidates": 1, "persisted": 0,
+                                                          "crop_decisions": ["password-secret"]},
+                                        },
                                         "frame_coverage": {"decoded_frames": 8, "inference_frames": 4,
                                                            "advertised_frames": "password-secret",
                                                            "private": "password-secret"}}),
@@ -52,7 +66,15 @@ def test_support_export_is_admin_only_and_excludes_private_data(client, monkeypa
     assert data["recent_processing_runs"][0]["frame_coverage"] == {"decoded_frames": 8, "inference_frames": 4}
     assert data["recent_processing_runs"][0]["model_classes"] == ["person", "motorcycle"]
     assert data["recent_processing_runs"][0]["counterflow"] == {
-        "observations": {"outside_lane": 8}, "longest_opposite_sec": 2.75,
+        "observations": {"outside_lane": 8}, "longest_opposite_sec": 2.75, "required_duration_sec": 4.0,
+    }
+    assert data["recent_processing_runs"][0]["illegal_terminal_scene"] == {
+        "has_no_loading_zone": True, "has_activity_region": False,
+    }
+    assert data["recent_processing_runs"][0]["pickup_review"] == {
+        "scanner_enabled": True, "scanner_loaded": False, "scanner_failed": True,
+        "frames_scanned": 8, "crops_scanned": 11, "decision_kept": 3,
+        "collector_enabled": True, "candidates": 1, "persisted": 0,
     }
     assert any(event["action"] == "api_process_video" for event in data["recent_activity"])
     assert any(event["action"] == "review_queue" for event in data["recent_activity"])

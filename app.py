@@ -148,6 +148,40 @@ def api_support_diagnostics():
                     "longest_opposite_sec": longest
                     if type(longest) in (int, float) and 0 <= longest <= 10**9 else None,
                 }
+                duration = counterflow.get("required_duration_sec")
+                if type(duration) in (int, float) and 0 <= duration <= 10**9:
+                    run["counterflow"]["required_duration_sec"] = duration
+            terminal_scene = diagnostics.get("illegal_terminal_scene")
+            if isinstance(terminal_scene, dict):
+                run["illegal_terminal_scene"] = {
+                    key: terminal_scene[key]
+                    for key in ("has_no_loading_zone", "has_activity_region")
+                    if type(terminal_scene.get(key)) is bool
+                }
+            scan = diagnostics.get("pickup_person_scan")
+            if isinstance(scan, dict):
+                pickup = {
+                    f"scanner_{key}": scan[key]
+                    for key in ("enabled", "loaded") if type(scan.get(key)) is bool
+                }
+                if "disabled_reason" in scan:
+                    pickup["scanner_failed"] = bool(scan["disabled_reason"])
+                counts = scan.get("counters")
+                if isinstance(counts, dict):
+                    pickup.update({
+                        key: counts[key]
+                        for key in ("frames_scanned", "crops_scanned", "decision_kept")
+                        if type(counts.get(key)) is int and 0 <= counts[key] <= 2**53 - 1
+                    })
+                collector = scan.get("collector")
+                if isinstance(collector, dict):
+                    if type(collector.get("enabled")) is bool:
+                        pickup["collector_enabled"] = collector["enabled"]
+                    for key in ("candidates", "persisted"):
+                        count = collector.get(key)
+                        if type(count) is int and 0 <= count <= 2**53 - 1:
+                            pickup[key] = count
+                run["pickup_review"] = pickup
             classes = diagnostics.get("model_classes")
             run["model_classes"] = [c for c in classes if isinstance(c, str) and c in allowed_classes][:30] if isinstance(classes, list) else None
             capabilities = diagnostics.get("rule_capabilities")

@@ -3,6 +3,33 @@
 import numpy as np
 
 
+def test_configured_pickup_checkpoint_resolves_from_project_directory(tmp_path, monkeypatch):
+    import config
+    from core.pickup_person_scan import PickupPersonCropScanner
+
+    checkpoint = tmp_path / "models" / "pickup.pt"
+    checkpoint.parent.mkdir()
+    checkpoint.touch()
+    worker_dir = tmp_path / "worker"
+    worker_dir.mkdir()
+    monkeypatch.chdir(worker_dir)
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(config, "PICKUP_PERSON_WEIGHTS", "models/pickup.pt")
+
+    class Model:
+        names = {0: "person"}
+
+    loaded = []
+
+    def load(path):
+        loaded.append(path)
+        return Model()
+
+    scanner = PickupPersonCropScanner(model_loader=load)
+    assert scanner._load()
+    assert loaded == [str(checkpoint)]
+
+
 class _Box:
     def __init__(self, xyxy, cls=0, conf=0.9):
         self.xyxy = np.asarray([xyxy], dtype=float)
