@@ -247,6 +247,14 @@
                                value="{{ processing_limits.max_concurrent_jobs_per_account }}" min="1" max="3" step="1">
                     </div>
                 </div>
+                <hr class="my-4">
+                <h6>Video Uploads</h6>
+                <div class="mb-3">
+                    <label class="form-label" for="maxVideoUpload">Maximum size per video (MiB)</label>
+                    <input type="number" class="form-control" id="maxVideoUpload" min="1" max="{{ upload_ceiling_mb }}"
+                           step="1" value="{{ upload_limit_mb }}" required aria-describedby="maxVideoUploadHelp">
+                    <div id="maxVideoUploadHelp" class="form-text">Applies to each video when its upload starts. The deployment ceiling is {{ upload_ceiling_mb }} MiB.</div>
+                </div>
                 <button type="button" class="btn btn-danger" id="btnSaveSettings"><i class="bi bi-check-lg me-1"></i> Save Settings</button>
             </div>
         </div>

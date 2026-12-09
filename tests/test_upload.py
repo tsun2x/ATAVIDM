@@ -54,15 +54,87 @@ class TestSizeLimit:
         assert upload_mod.config.MAX_CONTENT_LENGTH == 3072 * 1024 * 1024
 
     def test_rejects_over_max(self, monkeypatch):
-        monkeypatch.setattr(upload_mod.config, "MAX_UPLOAD_MB", 1)
-        monkeypatch.setattr(upload_mod.config, "MAX_CONTENT_LENGTH", 1 * 1024 * 1024)
-
-        class FakeFile:
-            filename = "big.mp4"
-            content_length = 2 * 1024 * 1024
-
+        storage = FileStorage(stream=io.BytesIO(b"xx"), filename="big.mp4", content_length=1)
         with pytest.raises(UploadError):
-            validate_upload(FakeFile(), 2 * 1024 * 1024)
+            validate_upload(storage, 1)
+
+    def test_admin_limit_applies_per_video_to_existing_sessions(self, enforcer_client, test_db, monkeypatch, tmp_path):
+        import app as flask_app
+        from core import auth
+
+        monkeypatch.setattr(upload_mod, "check_disk_space", lambda *args, **kwargs: None)
+        monkeypatch.setattr(upload_mod.config, "UPLOAD_FOLDER", str(tmp_path))
+        monkeypatch.setattr(flask_app, "_extract_uploaded_video_frame", lambda *args: None)
+        test_db.create_user("upload_admin", auth.hash_password("upload-test-admin"), role="admin")
+        admin = flask_app.app.test_client()
+        admin.post("/login", data={"username": "upload_admin", "password": "upload-test-admin"})
+        assert enforcer_client.post("/api/settings", json={"max_upload_mb": 1}).status_code == 403
+        rejected = admin.post("/api/settings", json={"max_upload_mb": upload_mod.config.MAX_UPLOAD_MB + 1})
+        assert rejected.status_code == 400
+        assert admin.post("/api/settings", json={"max_upload_mb": 2}).status_code == 200
+
+        def upload(name, size):
+            return enforcer_client.post(
+                "/api/upload-video",
+                data={"video": (io.BytesIO(b"x" * size), name)},
+                content_type="multipart/form-data",
+            )
+
+        assert upload("before-change.mp4", upload_mod.MIB + 1).status_code == 200
+        assert admin.post("/api/settings", json={"max_upload_mb": 1}).status_code == 200
+        assert test_db.get_setting("max_upload_mb") == "1"
+        assert enforcer_client.get("/api/upload-video/limit").get_json() == {"max_upload_mb": 1}
+        assert b"Max 1 MiB per video" in enforcer_client.get("/live-monitor").data
+        rejected = upload("over-limit.mp4", upload_mod.MIB + 1)
+        assert rejected.status_code == 413
+        assert rejected.get_json()["max_upload_mb"] == 1
+        assert not (tmp_path / "over-limit.mp4").exists()
+        assert upload("below-limit.mp4", upload_mod.MIB - 1).status_code == 200
+        exact = upload("exact-limit.mp4", upload_mod.MIB)
+        assert exact.status_code == 200
+        assert exact.get_json()["video"]["file_size_bytes"] == upload_mod.MIB
+        assert (tmp_path / "before-change.mp4").exists()
+
+    def test_delete_during_frame_extraction_cleans_late_preview(self, client, test_db, monkeypatch, tmp_path):
+        import app as flask_app
+        from core import auth
+
+        monkeypatch.setattr(upload_mod.config, "UPLOAD_FOLDER", str(tmp_path / "uploads"))
+        monkeypatch.setattr(upload_mod.config, "FRAMES_FOLDER", str(tmp_path / "frames"))
+        monkeypatch.setattr(upload_mod.config, "EVIDENCE_FOLDER", str(tmp_path / "evidence"))
+        monkeypatch.setattr(upload_mod.config, "ANNOTATED_FOLDER", str(tmp_path / "annotated"))
+        source = tmp_path / "uploads" / "unannotated.mp4"
+        source.parent.mkdir()
+        source.write_bytes(b"disposable video")
+        (tmp_path / "frames").mkdir()
+        test_db.create_user("delete_admin", auth.hash_password("delete-test-admin"), role="admin")
+        client.post("/login", data={"username": "delete_admin", "password": "delete-test-admin"})
+        video_id = test_db.insert_video(filename=source.name, filepath=str(source), status="uploaded")
+        frame = flask_app.frame_path_for_video(video_id)
+        started = threading.Event()
+        resume = threading.Event()
+
+        def extract(_path, _video_id):
+            started.set()
+            assert resume.wait(timeout=10)
+            frame.write_bytes(b"late preview")
+            return str(frame)
+
+        monkeypatch.setattr(flask_app, "extract_first_frame", extract)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(flask_app._extract_uploaded_video_frame, video_id, str(source), None)
+            try:
+                assert started.wait(timeout=5)
+                response = client.delete(f"/api/videos/{video_id}", json={"confirm_filename": source.name})
+                assert response.status_code == 200
+            finally:
+                resume.set()
+            worker.result(timeout=5)
+
+        assert test_db.get_video(video_id) is None
+        assert not source.exists()
+        assert not frame.exists()
+        assert video_id not in flask_app._uploaded_frame_jobs
 
 
 class TestFormatFileSize:

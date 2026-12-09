@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin, urlparse
 from datetime import date, datetime
 from pathlib import Path
@@ -22,6 +23,7 @@ from flask import (
     Flask,
     Response,
     flash,
+    g,
     jsonify,
     redirect,
     render_template,
@@ -71,7 +73,11 @@ from core.motorcycle_detail_scan import (
 from core.processing_preview import preview_hub
 from core.processing_progress import ProgressTracker
 from core.processing_jobs import build_processing_jobs_snapshot
-from core.upload import UploadError, ensure_upload_dir, format_file_size, save_video_file, validate_upload
+from core.upload import (
+    MIB, UPLOAD_FORM_HEADROOM, UPLOAD_LIMIT_KEY, UploadError, UploadSizeError,
+    effective_upload_limit_mb, ensure_upload_dir, format_file_size,
+    parse_upload_limit, save_video_file, validate_upload,
+)
 from core.upload_analytics import build_upload_processing_analytics
 from core.upload_analytics import _tz as _application_timezone
 from core.video_lifecycle import (
@@ -95,7 +101,7 @@ from database import db
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = config.FLASK_SECRET_KEY
-app.config["MAX_CONTENT_LENGTH"] = config.MAX_CONTENT_LENGTH
+app.config["MAX_CONTENT_LENGTH"] = config.MAX_CONTENT_LENGTH + UPLOAD_FORM_HEADROOM
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = config.SESSION_COOKIE_SECURE
@@ -222,6 +228,7 @@ _processing_jobs: dict[int, dict] = {}
 _processing_cancel_events: dict[int, threading.Event] = {}
 _uploaded_frame_jobs: dict[int, dict[str, Any]] = {}
 _uploaded_frame_jobs_lock = threading.Lock()
+_uploaded_frame_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="upload-frame")
 
 # Shared two-slot reservation for local inference callers. Durable SQLite claims
 # additionally cap uploaded-video jobs across app processes and apply the
@@ -329,6 +336,8 @@ def _db_video_to_ui(row: dict) -> dict:
 
 def _extract_uploaded_video_frame(video_id: int, filepath: str, actor_user_id: int | None) -> None:
     """Prepare the annotation preview outside the long-running upload request."""
+    if db.get_video(video_id) is None:
+        return
     try:
         frame_path = extract_first_frame(filepath, video_id)
         if not Path(frame_path).is_file():
@@ -350,6 +359,14 @@ def _extract_uploaded_video_frame(video_id: int, filepath: str, actor_user_id: i
         logger.exception("Reference frame extraction failed for video %s", video_id)
         state = {"state": "failed", "error": "Reference frame extraction failed."}
     with _uploaded_frame_jobs_lock:
+        if db.get_video(video_id) is None:
+            # A delete may have committed while this worker was decoding.
+            _uploaded_frame_jobs.pop(video_id, None)
+            try:
+                frame_path_for_video(video_id).unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Could not remove reference frame for deleted video %s", video_id)
+            return
         _uploaded_frame_jobs[int(video_id)] = state
 
 
@@ -1030,9 +1047,11 @@ def inject_globals():
 
 @app.errorhandler(413)
 def request_entity_too_large(_error):
+    limit_mb = getattr(g, "upload_limit_mb", config.MAX_UPLOAD_MB)
     return jsonify({
         "success": False,
-        "error": f"File exceeds maximum upload size of {config.MAX_UPLOAD_MB} MB.",
+        "error": f"File exceeds maximum upload size of {limit_mb} MiB.",
+        "max_upload_mb": limit_mb,
     }), 413
 
 
@@ -1136,7 +1155,7 @@ def live_monitor():
         zone_templates=[_template_to_ui(t) for t in db.list_zone_templates()],
         violation_catalog=violation_catalog_for_ui(),
         enabled_violations=list(load_enabled_violations()),
-        max_upload_mb=config.MAX_UPLOAD_MB,
+        max_upload_mb=effective_upload_limit_mb(),
         user_role=(actor or {}).get("role", "viewer"),
         current_user_id=(actor or {}).get("id"),
         uploader_accounts=db.list_users() if _is_admin_actor(actor) else [],
@@ -1500,6 +1519,8 @@ def settings():
         users=[_user_to_ui(u) for u in db.list_users()],
         settings=load_rule_parameters(),
         processing_limits=db.get_processing_limits(),
+        upload_limit_mb=effective_upload_limit_mb(),
+        upload_ceiling_mb=config.MAX_UPLOAD_MB,
         violation_catalog=violation_catalog_for_ui(),
         violation_groups=violation_groups_for_ui(),
         enabled_violations=list(load_enabled_violations()),
@@ -1839,9 +1860,25 @@ def api_save_annotation(video_id: int):
     return jsonify(response)
 
 
+@app.get("/api/upload-video/limit")
+@auth.role_required("enforcer")
+def api_upload_video_limit():
+    response = jsonify({"max_upload_mb": effective_upload_limit_mb()})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.route("/api/upload-video", methods=["POST"])
 @auth.role_required("enforcer")
 def api_upload_video():
+    g.upload_limit_mb = effective_upload_limit_mb()
+    limit_bytes = g.upload_limit_mb * MIB
+    request_limit = limit_bytes + UPLOAD_FORM_HEADROOM
+    # Flask 3.1 also enforces this per-request bound for streams without Content-Length.
+    if app.request_class.max_content_length.fset is not None:
+        request.max_content_length = min(request_limit, app.config["MAX_CONTENT_LENGTH"])
+    if request.content_length is not None and request.content_length > request_limit:
+        return request_entity_too_large(None)
     file = request.files.get("video")
     condition = request.form.get("condition", "peak")
     if condition not in CONDITIONS:
@@ -1864,16 +1901,8 @@ def api_upload_video():
     filepath = None
     video_registered = False
     try:
-        validate_upload(file, request.content_length)
-        filename, filepath = save_video_file(file)
-        file_size = 0
-        if file.content_length:
-            file_size = file.content_length
-        else:
-            try:
-                file_size = os.path.getsize(filepath)
-            except OSError:
-                file_size = 0
+        file_size = validate_upload(file, limit_bytes)
+        filename, filepath = save_video_file(file, size_bytes=file_size)
 
         user = auth.current_user()
         video_id = db.insert_video(
@@ -1908,12 +1937,7 @@ def api_upload_video():
             if app.testing:
                 _extract_uploaded_video_frame(*frame_args)
             else:
-                threading.Thread(
-                    target=_extract_uploaded_video_frame,
-                    args=frame_args,
-                    name=f"upload-frame-{video_id}",
-                    daemon=True,
-                ).start()
+                _uploaded_frame_executor.submit(_extract_uploaded_video_frame, *frame_args)
         except RuntimeError:
             logger.exception("Could not start reference frame extraction for video %s", video_id)
             with _uploaded_frame_jobs_lock:
@@ -1944,6 +1968,8 @@ def api_upload_video():
             "requires_annotation": True,
             "recording_time_known": recorded_at is not None,
         })
+    except UploadSizeError:
+        return request_entity_too_large(None)
     except UploadError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     except Exception as exc:
@@ -3346,6 +3372,16 @@ def api_delete_video(video_id: int):
         )
     except VideoLifecycleError as exc:
         return jsonify({"success": False, "error": str(exc)}), exc.status_code
+    with _uploaded_frame_jobs_lock:
+        _uploaded_frame_jobs.pop(video_id, None)
+        # A preview can be published after the lifecycle service collected paths.
+        # Either this post-commit cleanup or the worker's post-write check sees it.
+        try:
+            frame_path_for_video(video_id).unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not remove reference frame for deleted video %s", video_id)
+            warning = "The video was deleted, but its reference frame could not be cleaned up."
+            result["cleanup_warning"] = " ".join(filter(None, (result.get("cleanup_warning"), warning)))
     _processing_jobs.pop(video_id, None)
     preview_hub.clear(video_id)
     return jsonify(result)
@@ -5257,6 +5293,8 @@ def api_get_settings():
             "success": True,
             "settings": load_rule_parameters(),
             "processing_limits": db.get_processing_limits(),
+            "upload_limit_mb": effective_upload_limit_mb(),
+            "upload_ceiling_mb": config.MAX_UPLOAD_MB,
             "enabled_violations": list(load_enabled_violations()),
             "violation_catalog": violation_catalog_for_ui(),
             "violation_groups": violation_groups_for_ui(),
@@ -5282,7 +5320,9 @@ def api_save_settings():
             payload,
             current=db.get_processing_limits(),
         )
-    except RuleParameterValidationError as exc:
+        if UPLOAD_LIMIT_KEY in payload:
+            values[UPLOAD_LIMIT_KEY] = parse_upload_limit(payload[UPLOAD_LIMIT_KEY])
+    except (RuleParameterValidationError, UploadError) as exc:
         # Atomic rejection: do not write partial parameter updates.
         return jsonify({"success": False, "error": str(exc)}), 400
 
@@ -5309,6 +5349,7 @@ def api_save_settings():
             "enabled_violations": list(enabled),
             "settings": settings_to_save,
             "processing_limits": db.get_processing_limits(),
+            "upload_limit_mb": effective_upload_limit_mb(),
         }
     )
 

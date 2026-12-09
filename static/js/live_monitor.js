@@ -288,10 +288,21 @@
                 if (!response.ok) throw new Error("Could not load zone templates.");
                 return response.json();
             }),
-        ]).then(function (results) {
+        ]).then(async function (results) {
             if (!activeVideo || Number(activeVideo.db_id) !== Number(videoId)) return;
             const annotation = results[0].annotation;
             const templates = results[1].templates || [];
+            if (!annotation) {
+                const response = await fetch("/api/videos/" + videoId + "/frame-status", { cache: "no-store" });
+                if (!response.ok) throw new Error("Could not check this video's reference frame.");
+                const status = await response.json();
+                if (!activeVideo || Number(activeVideo.db_id) !== Number(videoId)) return;
+                if (status.state !== "ready") {
+                    showToast("Reference Frame", status.error || "The reference frame is still preparing. Try again shortly.", "warning");
+                    return;
+                }
+                video = status.video || video;
+            }
             const existingScene = annotation
                 ? window.TAVIDMZoneEditor.parseSceneDocument(annotation.zones_json, window.TAVIDM_ZONE_TYPES || [])
                 : null;

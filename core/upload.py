@@ -11,6 +11,12 @@ from werkzeug.datastructures import FileStorage
 from werkzeug.utils import secure_filename
 
 import config
+from database import db
+
+UPLOAD_LIMIT_KEY = "max_upload_mb"
+MIB = 1024 * 1024
+# Allow room for form fields and multipart boundaries, separate from video bytes.
+UPLOAD_FORM_HEADROOM = 64 * 1024
 
 # Headroom reserved on top of the file size so the upload + extraction have room
 # to complete without filling the disk. Documented in README / .env.example.
@@ -23,6 +29,38 @@ class UploadError(Exception):
     """Raised when an upload fails validation or saving."""
 
 
+class UploadSizeError(UploadError):
+    """Raised when the uploaded video exceeds the per-file limit."""
+
+
+def parse_upload_limit(value: object) -> int:
+    if isinstance(value, int) and not isinstance(value, bool):
+        limit = value
+    elif (
+        isinstance(value, str)
+        and value.isascii()
+        and value.isdecimal()
+        and len(value) <= len(str(config.MAX_UPLOAD_MB))
+    ):
+        limit = int(value)
+    else:
+        raise UploadError("Maximum video size must be a whole number.")
+    if not 1 <= limit <= config.MAX_UPLOAD_MB:
+        raise UploadError(f"Maximum video size must be between 1 and {config.MAX_UPLOAD_MB} MiB.")
+    return limit
+
+
+def effective_upload_limit_mb() -> int:
+    stored = db.get_setting(UPLOAD_LIMIT_KEY)
+    if stored is not None:
+        try:
+            return parse_upload_limit(stored)
+        except UploadError:
+            # The deployment ceiling may have changed after this value was saved.
+            pass
+    return config.MAX_UPLOAD_MB
+
+
 def allowed_file(filename: str) -> bool:
     if not filename or "." not in filename:
         return False
@@ -30,16 +68,20 @@ def allowed_file(filename: str) -> bool:
     return ext in config.ALLOWED_VIDEO_EXTENSIONS
 
 
-def validate_upload(file: FileStorage, content_length: int | None) -> None:
+def validate_upload(file: FileStorage | None, limit_bytes: int) -> int:
     if file is None or not file.filename:
         raise UploadError("No file selected.")
 
     if not allowed_file(file.filename):
         raise UploadError("Only MP4 video files are allowed.")
 
-    if content_length is not None and content_length > config.MAX_CONTENT_LENGTH:
-        max_mb = config.MAX_UPLOAD_MB
-        raise UploadError(f"File exceeds maximum upload size of {max_mb} MB.")
+    # Werkzeug spools uploaded files to a seekable stream. Per-part Content-Length
+    # is optional and comes from the client.
+    size = file.stream.seek(0, os.SEEK_END)
+    file.stream.seek(0)
+    if size > limit_bytes:
+        raise UploadSizeError(f"File exceeds maximum upload size of {limit_bytes // MIB} MiB.")
+    return size
 
 
 def check_disk_space(required_bytes: int, path: str | None = None) -> None:
@@ -71,7 +113,7 @@ def ensure_upload_dir() -> Path:
     return upload_dir
 
 
-def save_video_file(file: FileStorage) -> tuple[str, str]:
+def save_video_file(file: FileStorage, *, size_bytes: int | None = None) -> tuple[str, str]:
     """Save uploaded file; returns (secure_filename, absolute_filepath)."""
     upload_dir = ensure_upload_dir()
     original = secure_filename(file.filename)
@@ -80,7 +122,7 @@ def save_video_file(file: FileStorage) -> tuple[str, str]:
 
     # Guard disk space before writing. The browser may not report a size, so
     # fall back to the configured maximum when content_length is missing.
-    expected_size = file.content_length or config.MAX_CONTENT_LENGTH
+    expected_size = size_bytes if size_bytes is not None else (file.content_length or config.MAX_CONTENT_LENGTH)
     check_disk_space(expected_size, path=str(upload_dir))
 
     stem = Path(original).stem

@@ -22,6 +22,8 @@
     });
 
     document.getElementById("btnSaveSettings")?.addEventListener("click", function () {
+        const uploadLimit = document.getElementById("maxVideoUpload");
+        if (uploadLimit && !uploadLimit.reportValidity()) return;
         const enabledViolations = [];
         document.querySelectorAll(".violation-group-toggle").forEach(function (el) {
             if (el.dataset.toggleable !== "true") return;
@@ -63,6 +65,9 @@
             max_concurrent_jobs_per_account: document.getElementById("maxConcurrentJobsPerAccount")?.value,
             enabled_violations: enabledViolations,
         };
+        if (uploadLimit && uploadLimit.value !== uploadLimit.defaultValue) {
+            body.max_upload_mb = uploadLimit.valueAsNumber;
+        }
         if (confidenceInput?.value !== confidenceInput?.defaultValue &&
             Number.isFinite(confidencePercent) && confidencePercent >= 50 && confidencePercent <= 100) {
             body.confidence_threshold = (confidencePercent / 100).toFixed(2);
@@ -78,7 +83,14 @@
                     if (body.confidence_threshold !== undefined) {
                         confidenceInput.defaultValue = String(confidencePercent);
                     }
-                    showToast("Settings Saved", "Rule parameters, processing capacity, and violation toggles updated.", "success");
+                    if (uploadLimit && Number.isInteger(payload.upload_limit_mb)) {
+                        const currentValue = uploadLimit.value;
+                        const mayUpdate = currentValue === uploadLimit.defaultValue ||
+                            Number(currentValue) === body.max_upload_mb;
+                        uploadLimit.defaultValue = String(payload.upload_limit_mb);
+                        if (mayUpdate) uploadLimit.value = uploadLimit.defaultValue;
+                    }
+                    showToast("Settings Saved", "Video upload limits and system settings updated.", "success");
                 } else {
                     showToast("Error", payload.error || "Save failed.", "danger");
                 }

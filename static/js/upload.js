@@ -8,6 +8,8 @@
     const dropzone = document.getElementById("uploadDropzone");
     const fileInput = document.getElementById("videoFileInput");
     const btnBrowse = document.getElementById("btnBrowseVideo");
+    const folderInput = document.getElementById("videoFolderInput");
+    const btnBrowseFolder = document.getElementById("btnBrowseVideoFolder");
     const selectedWrap = document.getElementById("uploadSelected");
     const selectedName = document.getElementById("selectedFileName");
     const btnUpload = document.getElementById("btnUploadVideo");
@@ -18,6 +20,11 @@
     const uploadRecordedDate = document.getElementById("uploadRecordedDate");
     const uploadRecordedTime = document.getElementById("uploadRecordedTime");
     const videoList = document.getElementById("videoList");
+    const batchPanel = document.getElementById("uploadBatch");
+    const batchList = document.getElementById("uploadBatchList");
+    const batchRowTemplate = document.getElementById("uploadBatchRow");
+    const singleRecording = document.getElementById("uploadSingleRecording");
+    const conditionLabel = document.getElementById("uploadConditionLabel");
 
     function refreshRecordingDateLimit() {
         if (!uploadRecordedDate || !uploadRecordedDate.dataset.timezone) return;
@@ -62,11 +69,14 @@
     if (!dropzone || !fileInput) return;
 
     const zoneTypes = window.TAVIDM_ZONE_TYPES || [];
-    const maxMb = parseInt(dropzone.dataset.maxMb || "500", 10);
-    const maxBytes = maxMb * 1024 * 1024;
+    let maxMb = Number(dropzone.dataset.maxMb);
 
     let selectedFile = null;
     let activeXhr = null;
+    let batchEntries = null;
+    let batchRunning = false;
+    let stopBatch = false;
+    let selectionGeneration = 0;
     let wizardModal = null;
     let zoneEditor = null;
     let wizardState = {
@@ -155,40 +165,64 @@
     }
 
     function resetSelection() {
+        selectionGeneration++;
         selectedFile = null;
+        batchEntries = null;
+        batchList.replaceChildren();
+        batchPanel.classList.add("d-none");
+        singleRecording.classList.remove("d-none");
+        conditionLabel.textContent = "Traffic Condition (manual)";
+        uploadCondition.disabled = false;
         fileInput.value = "";
+        folderInput.value = "";
         selectedWrap.classList.add("d-none");
         dropzone.classList.remove("d-none");
         progressWrap.classList.add("d-none");
         progressBar.style.width = "0%";
         btnUpload.disabled = false;
         btnCancel.disabled = true;
+        btnCancel.textContent = "Cancel";
         btnUpload.innerHTML = '<i class="bi bi-upload me-1"></i> Upload';
+        setUploadStage("");
+    }
+
+    function updateUploadLimit(value) {
+        if (!Number.isInteger(value) || value < 1) return;
+        maxMb = value;
+        document.querySelectorAll("[data-upload-limit]").forEach(function (label) {
+            label.textContent = "MP4 only · Max " + maxMb + " MiB per video";
+        });
+    }
+
+    async function refreshUploadLimit() {
+        try {
+            const response = await fetch("/api/upload-video/limit", { cache: "no-store" });
+            if (response.ok) updateUploadLimit((await response.json()).max_upload_mb);
+        } catch (error) {
+            // Keep the last displayed value. The upload endpoint enforces the current limit.
+        }
     }
 
     function validateClient(file) {
         if (!file) return "No file selected.";
         const name = file.name.toLowerCase();
         if (!name.endsWith(".mp4")) return "Only MP4 video files are allowed.";
-        if (file.size > maxBytes) return "File exceeds maximum size of " + maxMb + " MB.";
+        if (file.size > maxMb * 1024 * 1024) return "File exceeds " + maxMb + " MiB.";
         return null;
     }
 
     function selectFile(file) {
-        const error = validateClient(file);
-        if (error) {
-            showToast("Upload Error", error, "danger");
-            return;
-        }
         selectedFile = file;
         selectedName.textContent = file.name + " (" + formatBytes(file.size) + ")";
         dropzone.classList.add("d-none");
         selectedWrap.classList.remove("d-none");
+        btnCancel.disabled = false;
+        setUploadStage(validateClient(file) || "");
     }
 
     function formatBytes(bytes) {
-        if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-        return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+        if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KiB";
+        return (bytes / (1024 * 1024)).toFixed(1) + " MiB";
     }
 
     function showWizardStep(step) {
@@ -506,77 +540,57 @@
         }
     }
 
-    function appendVideoToList(video) {
+    function appendVideoToList(video, { select = true } = {}) {
         if (!videoList) return;
-        const empty = videoList.querySelector(".text-center.text-muted");
-        if (empty) empty.remove();
-
-        const existingCheckbox = videoList.querySelector('.bulk-video-check[value="' + video.db_id + '"]');
-        const existingRow = existingCheckbox && existingCheckbox.closest(".camera-item-row");
-        if (existingRow) {
-            const existingButton = existingRow.querySelector(".camera-item");
-            const statusLabel = existingRow.querySelector(".video-status-label");
-            const ready = !!(video.has_annotation && (video.status === "ready" || video.status === "processed"));
-            existingCheckbox.disabled = !ready;
-            existingCheckbox.checked = false;
-            existingCheckbox.setAttribute("data-ready", ready ? "1" : "0");
-            if (existingButton) existingButton.dataset.video = JSON.stringify(video);
-            if (statusLabel) {
-                const condition = video.condition || "peak";
-                statusLabel.textContent = condition.charAt(0).toUpperCase() + condition.slice(1) +
-                    " · " + (video.status || (video.has_annotation ? "ready" : "annotating"));
+        let check = videoList.querySelector('.bulk-video-check[value="' + Number(video.db_id) + '"]');
+        let row = check?.closest(".camera-item-row");
+        if (!row) {
+            row = document.createElement("div");
+            row.className = "camera-item-row d-flex align-items-stretch";
+            row.innerHTML =
+                '<label class="bulk-check-wrap px-2 d-flex align-items-center mb-0">' +
+                '<input type="checkbox" class="form-check-input bulk-video-check"></label>' +
+                '<button type="button" class="camera-item flex-grow-1">' +
+                '<div class="camera-thumb"><img src="/static/images/camera_thumb.svg" alt="">' +
+                '<span class="cam-status-dot"></span></div>' +
+                '<div class="camera-info"><span class="camera-name"><span data-upload-filename></span>' +
+                ' <span class="upload-badge">NEW</span></span>' +
+                '<span class="camera-location video-status-label"></span></div>' +
+                '<i class="bi bi-chevron-right"></i></button>';
+            check = row.querySelector(".bulk-video-check");
+            check.value = video.db_id;
+            row.querySelector("[data-upload-filename]").textContent = video.filename;
+            row.querySelector(".camera-name").title = video.filename;
+            const deleteTemplate = document.getElementById("uploadDeleteButtonTemplate");
+            if (deleteTemplate) {
+                const actions = deleteTemplate.content.cloneNode(true);
+                actions.querySelector(".video-delete-button").setAttribute("aria-label", "Delete " + video.filename);
+                row.append(actions);
             }
-            existingRow.querySelector(".cam-status-dot")?.classList.toggle("online", !!video.processed);
-            existingRow.querySelector(".cam-status-dot")?.classList.toggle("offline", !video.processed);
-            existingButton?.click();
-            return;
+            videoList.prepend(row);
+            document.getElementById("uploadedVideosEmpty")?.classList.add("d-none");
         }
-
-        const row = document.createElement("div");
-        row.className = "camera-item-row d-flex align-items-stretch";
         const ready = !!(video.has_annotation && (video.status === "ready" || video.status === "processed"));
-        const check = document.createElement("label");
-        check.className = "bulk-check-wrap px-2 d-flex align-items-center mb-0";
-        check.innerHTML =
-            '<input type="checkbox" class="form-check-input bulk-video-check" value="' + video.db_id + '"' +
-            ' data-ready="' + (ready ? "1" : "0") + '"' +
-            (ready ? "" : " disabled") +
-            ' aria-label="Select ' + (video.filename || "video") + '">';
+        check.disabled = !ready;
+        if (!ready) check.checked = false;
+        check.dataset.ready = ready ? "1" : "0";
+        check.setAttribute("aria-label", "Select " + video.filename);
 
-        const btn = document.createElement("button");
-        btn.className = "camera-item flex-grow-1";
-        btn.dataset.video = JSON.stringify(video);
-        const statusLabel = video.status || (video.has_annotation ? "ready" : "annotating");
-        btn.innerHTML =
-            '<div class="camera-thumb"><img src="/static/images/camera_thumb.svg" alt="">' +
-            '<span class="cam-status-dot ' + (video.processed ? "online" : "offline") + '"></span></div>' +
-            '<div class="camera-info"><span class="camera-name">' + video.filename +
-            ' <span class="upload-badge">NEW</span></span>' +
-            '<span class="camera-location video-status-label" data-db-id="' + video.db_id + '">' +
-            (video.condition || "peak") + " · " + statusLabel + "</span></div>" +
-            '<i class="bi bi-chevron-right"></i>';
-
-        row.appendChild(check);
-        row.appendChild(btn);
-        videoList.insertBefore(row, videoList.firstChild);
-        videoList.querySelectorAll(".camera-item").forEach(function (el) { el.classList.remove("active"); });
-        btn.classList.add("active");
-        btn.click();
+        const button = row.querySelector(".camera-item");
+        button.dataset.video = JSON.stringify(video);
+        const statusLabel = row.querySelector(".video-status-label");
+        const condition = video.condition || "peak";
+        statusLabel.dataset.dbId = video.db_id;
+        statusLabel.textContent = condition.charAt(0).toUpperCase() + condition.slice(1) +
+            " · " + (video.status || (video.has_annotation ? "ready" : "annotating"));
+        row.querySelector(".cam-status-dot")?.classList.toggle("online", !!video.processed);
+        row.querySelector(".cam-status-dot")?.classList.toggle("offline", !video.processed);
+        check.dispatchEvent(new Event("change", { bubbles: true }));
+        if (select) button.click();
     }
 
     function setUploadStage(label) {
-        const statusEl = document.getElementById("uploadStageStatus");
-        if (statusEl) statusEl.textContent = label;
-        else if (progressWrap) {
-            let stage = document.getElementById("uploadStageInline");
-            if (!stage) {
-                stage = document.createElement("div");
-                stage.id = "uploadStageInline";
-                stage.className = "small text-muted mb-2";
-                progressWrap.parentNode?.insertBefore(stage, progressWrap);
-            }
-            stage.textContent = label;
-        }
+        document.getElementById("uploadStageStatus").textContent = label;
     }
 
     function waitForUploadedFrame(payload, attempts) {
@@ -585,11 +599,12 @@
         fetch("/api/videos/" + videoId + "/frame-status", { credentials: "same-origin" })
             .then(function (response) {
                 return response.json().then(function (body) {
-                    return { ok: response.ok, body: body };
+                    return { ok: response.ok, status: response.status, body: body };
                 });
             })
             .then(function (result) {
                 const status = result.body;
+                if (result.status === 404) return;
                 if (!result.ok || !status.success) {
                     showToast("Preview Status", "The video was uploaded, but its preview status could not be checked. Check Uploaded Videos before retrying.", "warning");
                     return;
@@ -659,7 +674,6 @@
                 clearAnnotationDraft();
                 appendVideoToList(payload.video);
                 wizardModal?.hide();
-                resetSelection();
                 destroyEditor();
             })
             .catch(function () {
@@ -909,127 +923,212 @@
         wizardState.camera = null;
     });
 
-    function uploadFile() {
-        if (!selectedFile || activeXhr) return;
+    function sendUpload(file, condition, recordedAt) {
+        const formData = new FormData();
+        formData.append("video", file, file.name);
+        formData.append("condition", condition);
+        if (recordedAt) formData.append("recorded_at", recordedAt);
 
+        progressWrap.classList.remove("d-none");
+        progressBar.style.width = "0%";
+        setUploadStage("Preparing " + file.name);
+        return new Promise(function (resolve) {
+            const xhr = new XMLHttpRequest();
+            activeXhr = xhr;
+            function finish(result) {
+                activeXhr = null;
+                resolve(result);
+            }
+            xhr.upload.addEventListener("progress", function (event) {
+                if (event.lengthComputable) {
+                    progressBar.style.width = Math.round((event.loaded / event.total) * 100) + "%";
+                }
+                setUploadStage("Uploading / saving " + file.name);
+            });
+            xhr.upload.addEventListener("load", function () {
+                setUploadStage("Saving upload " + file.name);
+            });
+            xhr.addEventListener("load", function () {
+                let payload;
+                try { payload = JSON.parse(xhr.responseText); } catch (error) { /* gateway may send HTML */ }
+                updateUploadLimit(payload?.max_upload_mb);
+                if (xhr.status >= 200 && xhr.status < 300 && payload?.success) {
+                    finish({ payload });
+                } else {
+                    const message = xhr.status === 413
+                        ? "The server rejected this file size. Check the upload limit."
+                        : "Upload could not be verified (HTTP " + xhr.status + "). Check Uploaded Videos before retrying.";
+                    finish({ error: payload?.error || message, status: xhr.status });
+                }
+            });
+            xhr.addEventListener("error", function () {
+                finish({ error: "Network error. Check Uploaded Videos before retrying." });
+            });
+            xhr.addEventListener("abort", function () {
+                finish({ error: "Upload cancelled. Check Uploaded Videos if the file had already reached the server." });
+            });
+            xhr.open("POST", "/api/upload-video");
+            xhr.send(formData);
+        });
+    }
+
+    async function uploadFile() {
+        if (!selectedFile || activeXhr || btnUpload.disabled) return;
         refreshRecordingDateLimit();
-
-        const recordedDate = (uploadRecordedDate?.value || "").trim();
-        const recordedTime = (uploadRecordedTime?.value || "").trim();
+        const recordedDate = uploadRecordedDate.value;
+        const recordedTime = uploadRecordedTime.value;
         if (recordedDate && uploadRecordedDate.max && recordedDate > uploadRecordedDate.max) {
             showToast("Invalid Recording Date", "Recording date cannot be in the future.", "warning");
             uploadRecordedDate.focus();
             return;
         }
-        if (recordedDate && recordedTime && recordedDate === uploadRecordedDate.max &&
-                uploadRecordedTime.max && recordedTime > uploadRecordedTime.max) {
+        if (recordedDate && recordedTime && uploadRecordedTime.max && recordedTime > uploadRecordedTime.max) {
             showToast("Invalid Recording Time", "Recording time cannot be in the future.", "warning");
             uploadRecordedTime.focus();
             return;
         }
         if (Boolean(recordedDate) !== Boolean(recordedTime)) {
             showToast("Recording Time Needed", "Enter both the recording date and time, or leave both blank.", "warning");
-            (recordedDate ? uploadRecordedTime : uploadRecordedDate)?.focus();
+            (recordedDate ? uploadRecordedTime : uploadRecordedDate).focus();
             return;
         }
 
-        const formData = new FormData();
-        formData.append("video", selectedFile);
-        formData.append("condition", uploadCondition?.value || "peak");
-        if (recordedDate && recordedTime) {
-            // Preserve the API's local wall-clock timestamp format.
-            formData.append("recorded_at", recordedDate + " " + recordedTime);
+        btnUpload.disabled = true;
+        btnCancel.disabled = true;
+        await refreshUploadLimit();
+        btnCancel.disabled = false;
+        const error = validateClient(selectedFile);
+        if (error) {
+            setUploadStage(error);
+            btnUpload.disabled = false;
+            return;
+        }
+        const result = await sendUpload(selectedFile, uploadCondition.value,
+            recordedDate ? recordedDate + " " + recordedTime : "");
+        if (!result.payload) {
+            progressWrap.classList.add("d-none");
+            btnUpload.disabled = false;
+            setUploadStage(result.error);
+            return;
         }
 
-        const xhr = new XMLHttpRequest();
-        activeXhr = xhr;
+        const payload = result.payload;
+        resetSelection();
+        appendVideoToList(payload.video);
+        showToast("Upload Complete", payload.message, "success");
+        if (!payload.requires_annotation) return;
+        if (payload.frame_ready) {
+            openAnnotationWizard(payload);
+        } else if (payload.frame_error) {
+            showToast("Upload Saved; Preview Failed", payload.frame_error, "danger");
+        } else {
+            waitForUploadedFrame(payload, 0);
+        }
+    }
 
-        btnUpload.disabled = true;
+    function describeBatchFile(entry, message, tone) {
+        entry.status.textContent = formatBytes(entry.file.size) + " · " + message;
+        entry.status.className = "small mb-1 text-" + tone;
+    }
+
+    function setBatchButton() {
+        selectedName.textContent = batchEntries.length + (batchEntries.length === 1 ? " file selected" : " files selected");
+        btnUpload.textContent = "Upload batch";
+        btnUpload.disabled = !batchEntries.some(function (entry) { return !validateClient(entry.file); });
+    }
+
+    function selectBatch(files) {
+        batchEntries = [];
+        singleRecording.classList.add("d-none");
+        batchPanel.classList.remove("d-none");
+        dropzone.classList.add("d-none");
+        selectedWrap.classList.remove("d-none");
+        conditionLabel.textContent = "Default Traffic Condition";
         btnCancel.disabled = false;
-        btnUpload.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Uploading...';
-        progressWrap.classList.remove("d-none");
-        setUploadStage("Preparing");
+        for (const file of files) {
+            const row = batchRowTemplate.content.firstElementChild.cloneNode(true);
+            const name = file.webkitRelativePath || file.name;
+            row.querySelector("[data-file-name]").textContent = name;
+            const entry = {
+                file,
+                status: row.querySelector("[data-file-status]"),
+                condition: row.querySelector("[data-file-condition]"),
+                recordedAt: row.querySelector("[data-file-recorded-at]"),
+                remove: row.querySelector("[data-remove-file]"),
+            };
+            const problem = validateClient(file);
+            describeBatchFile(entry, problem || "Ready to upload", problem ? "danger" : "muted");
+            entry.remove.setAttribute("aria-label", "Remove " + name + " from batch");
+            entry.remove.addEventListener("click", function () {
+                batchEntries = batchEntries.filter(function (item) { return item !== entry; });
+                row.remove();
+                if (batchEntries.length) setBatchButton();
+                else resetSelection();
+            });
+            batchEntries.push(entry);
+            batchList.append(row);
+        }
+        setBatchButton();
+    }
 
-        xhr.upload.addEventListener("progress", function (e) {
-            if (e.lengthComputable) {
-                progressBar.style.width = Math.round((e.loaded / e.total) * 100) + "%";
+    async function selectFiles(files, folder = false) {
+        const selection = Array.from(files || []);
+        if (!selection.length || batchRunning || activeXhr) return;
+        const generation = ++selectionGeneration;
+        await refreshUploadLimit();
+        if (generation !== selectionGeneration || batchRunning || activeXhr) return;
+        resetSelection();
+        if (selection.length === 1 && !folder) selectFile(selection[0]);
+        else selectBatch(selection);
+    }
+
+    async function uploadBatch() {
+        if (batchRunning || btnUpload.disabled) return;
+        batchRunning = true;
+        stopBatch = false;
+        btnUpload.disabled = true;
+        btnCancel.textContent = "Stop after current file";
+        uploadCondition.disabled = true;
+        for (const entry of batchEntries) {
+            entry.condition.disabled = true;
+            entry.recordedAt.disabled = true;
+            entry.remove.disabled = true;
+        }
+
+        let saved = 0;
+        let failed = 0;
+        let skipped = 0;
+        for (const entry of batchEntries) {
+            if (!stopBatch) await refreshUploadLimit();
+            if (stopBatch) {
+                describeBatchFile(entry, "Not uploaded", "muted");
+                skipped++;
+                continue;
             }
-            setUploadStage("Uploading / saving");
-        });
-
-        xhr.upload.addEventListener("load", function () {
-            // Bytes reached the server; it is saving the upload and recording its row.
-            setUploadStage("Saving upload");
-        });
-
-        xhr.addEventListener("load", function () {
-            activeXhr = null;
-            btnCancel.disabled = true;
-            let payload;
-            try { payload = JSON.parse(xhr.responseText); } catch (err) {
-                showToast("Upload Error", "Server returned a non-JSON response (HTTP " + xhr.status + "). Check Uploaded Videos before retrying.", "danger");
-                btnUpload.disabled = false;
-                btnUpload.innerHTML = '<i class="bi bi-upload me-1"></i> Upload';
-                return;
+            const problem = validateClient(entry.file);
+            if (problem) {
+                describeBatchFile(entry, problem, "danger");
+                skipped++;
+                continue;
             }
-            if (xhr.status >= 200 && xhr.status < 300 && payload.success) {
-                if (payload.requires_annotation) {
-                    setUploadStage(payload.frame_ready ? "Awaiting zone annotation" : "Preparing reference frame");
-                } else {
-                    setUploadStage("Completed");
-                }
-                showToast("Upload Complete", payload.message, "success");
-                selectedWrap.classList.add("d-none");
-                dropzone.classList.remove("d-none");
-                progressWrap.classList.add("d-none");
-                progressBar.style.width = "0%";
-                btnUpload.disabled = false;
-                btnUpload.innerHTML = '<i class="bi bi-upload me-1"></i> Upload';
-                selectedFile = null;
-                fileInput.value = "";
-                if (payload.requires_annotation) {
-                    appendVideoToList(payload.video);
-                    if (payload.frame_pending) {
-                        showToast("Upload Saved", "Preparing the reference frame. The annotation step will open when it is ready.", "info");
-                        waitForUploadedFrame(payload, 0);
-                    } else if (payload.frame_ready) {
-                        openAnnotationWizard(payload);
-                    } else if (payload.frame_error) {
-                        showToast("Upload Saved; Preview Failed", payload.frame_error, "danger");
-                    } else {
-                        waitForUploadedFrame(payload, 0);
-                    }
-                } else {
-                    appendVideoToList(payload.video);
-                }
+            describeBatchFile(entry, "Uploading", "muted");
+            const result = await sendUpload(entry.file, entry.condition.value || uploadCondition.value, entry.recordedAt.value);
+            if (result.payload) {
+                appendVideoToList(result.payload.video, { select: false });
+                const description = result.payload.frame_error ? "Uploaded. Reference frame unavailable." : "Uploaded";
+                describeBatchFile(entry, description, result.payload.frame_error ? "warning" : "success");
+                saved++;
             } else {
-                setUploadStage("Failed");
-                showToast("Upload Error", payload.error || "Upload failed.", "danger");
-                btnUpload.disabled = false;
-                btnUpload.innerHTML = '<i class="bi bi-upload me-1"></i> Upload';
+                describeBatchFile(entry, result.error, "danger");
+                failed++;
+                if (result.status === 401 || result.status === 403) stopBatch = true;
             }
-        });
-
-        xhr.addEventListener("error", function () {
-            activeXhr = null;
-            showToast("Upload Error", "Network error during upload.", "danger");
-            btnUpload.disabled = false;
-            btnCancel.disabled = true;
-            btnUpload.innerHTML = '<i class="bi bi-upload me-1"></i> Upload';
-        });
-
-        xhr.addEventListener("abort", function () {
-            activeXhr = null;
-            showToast("Upload Cancelled", "Upload was cancelled.", "info");
-            btnUpload.disabled = false;
-            btnCancel.disabled = true;
-            btnUpload.innerHTML = '<i class="bi bi-upload me-1"></i> Upload';
-            progressWrap.classList.add("d-none");
-            progressBar.style.width = "0%";
-        });
-
-        xhr.open("POST", "/api/upload-video");
-        xhr.send(formData);
+        }
+        batchRunning = false;
+        progressWrap.classList.add("d-none");
+        btnCancel.disabled = false;
+        btnCancel.textContent = "Done";
+        setUploadStage(saved + " uploaded, " + failed + " failed, " + skipped + " skipped.");
     }
 
     dropzone.addEventListener("click", function (e) {
@@ -1041,9 +1140,10 @@
         fileInput.click();
     });
 
-    fileInput.addEventListener("change", function () {
-        if (fileInput.files?.[0]) selectFile(fileInput.files[0]);
-    });
+    btnBrowseFolder.classList.toggle("d-none", !("webkitdirectory" in folderInput));
+    btnBrowseFolder.addEventListener("click", function () { folderInput.click(); });
+    folderInput.addEventListener("change", function () { selectFiles(folderInput.files, true); });
+    fileInput.addEventListener("change", function () { selectFiles(fileInput.files); });
 
     ["dragenter", "dragover"].forEach(function (evt) {
         dropzone.addEventListener(evt, function (e) {
@@ -1059,16 +1159,24 @@
         });
     });
 
-    dropzone.addEventListener("drop", function (e) {
-        const file = e.dataTransfer?.files?.[0];
-        if (file) selectFile(file);
+    dropzone.addEventListener("drop", function (event) {
+        selectFiles(event.dataTransfer?.files);
     });
 
-    btnUpload?.addEventListener("click", uploadFile);
+    btnUpload.addEventListener("click", function () {
+        if (batchEntries) uploadBatch();
+        else uploadFile();
+    });
 
-    btnCancel?.addEventListener("click", function () {
-        if (activeXhr) activeXhr.abort();
-        else resetSelection();
+    btnCancel.addEventListener("click", function () {
+        if (batchRunning) {
+            stopBatch = true;
+            btnCancel.disabled = true;
+        } else if (activeXhr) {
+            activeXhr.abort();
+        } else {
+            resetSelection();
+        }
     });
 
     window.TAVIDM_upload = { resetSelection: resetSelection, openAnnotationWizard: openAnnotationWizard };

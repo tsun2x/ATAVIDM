@@ -1185,9 +1185,10 @@ class TestUploadStatusAndHistoryUi:
         js = Path('static/js/upload.js').read_text(encoding='utf-8')
         assert 'Preparing' in js
         assert 'Uploading / saving' in js
-        assert 'Extracting metadata' in js
-        # Extracting must be set on upload.load (in-flight), not only after response parse success path alone.
-        assert 'xhr.upload.addEventListener("load"' in js
+        # Transferred bytes remain in the saving phase until the server responds.
+        saving = js.index('xhr.upload.addEventListener("load"')
+        response = js.index('xhr.addEventListener("load"', saving)
+        assert 'Saving upload' in js[saving:response]
 
     def test_history_unknown_recorded_at(self, enforcer_client, test_db):
         vid = test_db.insert_video(filename='u.mp4', filepath='/tmp/u.mp4', status='ready')
