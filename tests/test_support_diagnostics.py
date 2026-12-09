@@ -35,6 +35,8 @@ def test_support_export_is_admin_only_and_excludes_private_data(client, monkeypa
                                             "enabled": True, "loaded": False,
                                             "disabled_reason": "password-secret",
                                             "weights": "password-secret",
+                                            "failure_code": "model_load_failed",
+                                            "weights_source": "password-secret",
                                             "counters": {"frames_scanned": 8, "crops_scanned": 11,
                                                          "decision_kept": 3, "password-secret": 1},
                                             "collector": {"enabled": True, "candidates": 1, "persisted": 0,
@@ -73,6 +75,7 @@ def test_support_export_is_admin_only_and_excludes_private_data(client, monkeypa
     }
     assert data["recent_processing_runs"][0]["pickup_review"] == {
         "scanner_enabled": True, "scanner_loaded": False, "scanner_failed": True,
+        "scanner_failure_code": "model_load_failed",
         "frames_scanned": 8, "crops_scanned": 11, "decision_kept": 3,
         "collector_enabled": True, "candidates": 1, "persisted": 0,
     }

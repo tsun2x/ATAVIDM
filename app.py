@@ -166,12 +166,20 @@ def api_support_diagnostics():
                 }
             scan = diagnostics.get("pickup_person_scan")
             if isinstance(scan, dict):
+                from core.pickup_person_scan import PICKUP_FAILURE_CODES, PICKUP_WEIGHTS_SOURCES
+
                 pickup = {
                     f"scanner_{key}": scan[key]
                     for key in ("enabled", "loaded") if type(scan.get(key)) is bool
                 }
                 if "disabled_reason" in scan:
                     pickup["scanner_failed"] = bool(scan["disabled_reason"])
+                for key, allowed in (
+                    ("weights_source", PICKUP_WEIGHTS_SOURCES), ("failure_code", PICKUP_FAILURE_CODES),
+                ):
+                    value = scan.get(key)
+                    if isinstance(value, str) and value in allowed:
+                        pickup[f"scanner_{key}"] = value
                 counts = scan.get("counters")
                 if isinstance(counts, dict):
                     pickup.update({

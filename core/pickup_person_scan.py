@@ -15,6 +15,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+import config
+from core import detector
 from core.detection_config import (
     PRETRAINED_WEIGHTS,
     YOLO_CLASS_CAR,
@@ -25,7 +27,11 @@ from core.tracker import TRACK_EXPIRY_SEC
 
 logger = logging.getLogger(__name__)
 
-SCANNER_VERSION = "pickup-person-scan-4"
+SCANNER_VERSION = "pickup-person-scan-5"
+PICKUP_WEIGHTS_SOURCES = frozenset({"configured", "local_yolov8m", "main_detector", "pretrained"})
+PICKUP_FAILURE_CODES = frozenset({
+    "checkpoint_missing", "model_load_failed", "person_class_missing", "inference_failed",
+})
 # Raw person boxes down to this score are logged for missed-rider diagnosis;
 # only boxes at or above the scanner confidence can become review evidence.
 DIAGNOSTIC_CONFIDENCE = 0.10
@@ -146,19 +152,28 @@ def _read_source_revision() -> str | None:
 SOURCE_REVISION = _read_source_revision()
 
 
-def _weights_path() -> str:
-    try:
-        import config
-
-        configured = str(getattr(config, "PICKUP_PERSON_WEIGHTS", "") or "").strip()
-    except Exception:  # pragma: no cover - configuration import is expected
-        return PRETRAINED_WEIGHTS
-    if not configured or configured == PRETRAINED_WEIGHTS:
-        return PRETRAINED_WEIGHTS
-    path = Path(configured)
-    if path.is_absolute() or path.is_file():
-        return str(path)
-    return str(Path(config.BASE_DIR) / path)
+def _weight_candidates() -> list[tuple[str, str]]:
+    configured = config.PICKUP_PERSON_WEIGHTS
+    local_yolov8m = (
+        Path.cwd() / PRETRAINED_WEIGHTS,
+        config.BASE_DIR / PRETRAINED_WEIGHTS,
+        config.BASE_DIR / "models" / PRETRAINED_WEIGHTS,
+    )
+    has_override = bool(configured and configured != PRETRAINED_WEIGHTS)
+    candidates: list[tuple[str, str]] = []
+    if has_override:
+        path = Path(configured)
+        if not path.is_absolute() and not path.is_file():
+            path = config.BASE_DIR / path
+        candidates.append((str(path.absolute()), "configured"))
+    local_checkpoints = [path for path in local_yolov8m if path.is_file()]
+    candidates.extend((str(path), "local_yolov8m") for path in local_checkpoints)
+    main_weights, _ = detector.resolve_weights_path()
+    if main_weights != PRETRAINED_WEIGHTS and Path(main_weights).is_file():
+        candidates.append((str(Path(main_weights).absolute()), "main_detector"))
+    if not has_override and not local_checkpoints:
+        candidates.append((PRETRAINED_WEIGHTS, "pretrained"))
+    return candidates
 
 
 class PickupPersonCropScanner:
@@ -191,6 +206,9 @@ class PickupPersonCropScanner:
         self._model: Any | None = None
         self._person_class_ids: set[int] = set()
         self._disabled_reason: str | None = None
+        self._failure_code: str | None = None
+        self._weights: str | None = None
+        self._weights_source: str | None = None
         self._next_track_id = -1
         self._previous: dict[tuple[int, int], list[dict[str, Any]]] = {}
         self._last_car_fallback_scan_sec: float | None = None
@@ -239,29 +257,49 @@ class PickupPersonCropScanner:
             return True
         if self._disabled_reason is not None:
             return False
-        path = _weights_path()
-        if path != PRETRAINED_WEIGHTS and not Path(path).is_file():
-            self._disabled_reason = "configured checkpoint is missing"
-        else:
-            try:
-                model = self._model_loader(path)
-                names = getattr(model, "names", None)
-                items = names.items() if isinstance(names, Mapping) else enumerate(names or ())
-                ids = {
-                    int(class_id)
-                    for class_id, name in items
-                    if str(name).strip().lower() == YOLO_CLASS_PERSON
-                    and str(class_id).lstrip("+-").isdigit()
-                }
-                if not ids:
-                    raise RuntimeError("checkpoint has no person class")
-                self._model = model
-                self._person_class_ids = ids
+        try:
+            candidates = _weight_candidates()
+        except (OSError, ValueError) as exc:
+            self._failure_code = "model_load_failed"
+            self._disabled_reason = str(exc) or type(exc).__name__
+            logger.warning("Could not locate pickup crop checkpoints: %s", self._disabled_reason)
+            return False
+        tried: set[str] = set()
+        for path, source in candidates:
+            if path in tried:
+                continue
+            tried.add(path)
+            self._weights = path
+            self._weights_source = source
+            code, reason = self._try_checkpoint(path, source)
+            if code is None:
+                self._failure_code = self._disabled_reason = None
                 return True
-            except Exception as exc:  # noqa: BLE001 - auxiliary stage fails open
-                self._disabled_reason = str(exc)
-        logger.error("pickup person crop submodel unavailable: %s", self._disabled_reason)
+            self._failure_code, self._disabled_reason = code, reason
+            logger.warning("Pickup crop checkpoint unavailable (%s, %s): %s", source, code, reason)
+        logger.error("Pickup person crop scanner unavailable for this run: %s", self._failure_code)
         return False
+
+    def _try_checkpoint(self, path: str, source: str) -> tuple[str | None, str | None]:
+        try:
+            if source != "pretrained" and not Path(path).is_file():
+                return "checkpoint_missing", "checkpoint file is missing"
+            model = self._model_loader(path)
+            names = getattr(model, "names", None)
+            items = names.items() if isinstance(names, Mapping) else enumerate(names or ())
+            ids = {
+                int(class_id)
+                for class_id, name in items
+                if str(name).strip().lower() == YOLO_CLASS_PERSON
+                and str(class_id).lstrip("+-").isdigit()
+            }
+        except Exception as exc:  # noqa: BLE001 - auxiliary stage fails open
+            return "model_load_failed", str(exc) or type(exc).__name__
+        if not ids:
+            return "person_class_missing", "checkpoint has no person class"
+        self._model = model
+        self._person_class_ids = ids
+        return None, None
 
     def _filter_decision(
         self,
@@ -593,6 +631,7 @@ class PickupPersonCropScanner:
     def _disable(self, reason: str) -> None:
         if self._disabled_reason is None:
             self._disabled_reason = reason
+            self._failure_code = "inference_failed"
             self._model = None
             logger.exception("pickup person crop submodel disabled: %s", reason)
 
@@ -605,9 +644,11 @@ class PickupPersonCropScanner:
         return {
             "enabled": self.enabled,
             "loaded": self._model is not None,
-            "weights": _weights_path(),
+            "weights": self._weights,
+            "weights_source": self._weights_source,
             "person_class_ids": sorted(self._person_class_ids),
             "disabled_reason": self._disabled_reason,
+            "failure_code": self._failure_code,
             "version": SCANNER_VERSION,
             "source_revision": SOURCE_REVISION,
             "pid": os.getpid(),

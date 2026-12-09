@@ -30,6 +30,75 @@ def test_configured_pickup_checkpoint_resolves_from_project_directory(tmp_path, 
     assert loaded == [str(checkpoint)]
 
 
+def test_default_pickup_scan_finds_local_yolov8m_outside_worker_directory(tmp_path, monkeypatch):
+    import config
+    from core.pickup_person_scan import PickupPersonCropScanner
+
+    checkpoint = tmp_path / "yolov8m.pt"
+    checkpoint.touch()
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    monkeypatch.chdir(worker)
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(config, "PICKUP_PERSON_WEIGHTS", "")
+
+    def load(path):
+        assert path == str(checkpoint), "The bare model name needs the worker's CWD or a download."
+        return _PersonModel()
+
+    scanner = PickupPersonCropScanner(model_loader=load)
+    people = _scan_test_pickup(scanner)
+    assert [person["source"] for person in people] == ["pickup_person_crop_submodel"]
+    assert scanner.summary()["weights_source"] == "local_yolov8m"
+
+
+def test_missing_pickup_override_uses_installed_main_weights_offline(tmp_path, monkeypatch):
+    import config
+    from core import detector
+    from core.pickup_person_scan import PickupPersonCropScanner
+
+    checkpoint = tmp_path / "tavidm_yolov8m.pt"
+    checkpoint.touch()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(config, "PICKUP_PERSON_WEIGHTS", "models/pickup_person_best.pt")
+    monkeypatch.setattr(detector, "resolve_weights_path", lambda: (str(checkpoint), True))
+    loaded = []
+
+    def load(path):
+        loaded.append(path)
+        assert path == str(checkpoint), "Recovery should use a local checkpoint."
+        return _PersonModel()
+
+    scanner = PickupPersonCropScanner(model_loader=load)
+    people = _scan_test_pickup(scanner)
+    assert [person["class_label"] for person in people] == ["person"]
+    assert loaded == [str(checkpoint)]
+    summary = scanner.summary()
+    assert summary["weights_source"] == "main_detector"
+    assert summary["disabled_reason"] is None
+    assert summary["counters"]["crops_scanned"] == 1
+
+
+def test_invalid_pickup_checkpoint_reports_failure_without_blocking_processing(tmp_path, monkeypatch):
+    import config
+    from core import detector
+    from core.pickup_person_scan import PickupPersonCropScanner
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(config, "PICKUP_PERSON_WEIGHTS", "")
+    monkeypatch.setattr(detector, "resolve_weights_path", lambda: ("yolov8m.pt", False))
+
+    class ModelWithoutPerson:
+        names = {0: "car"}
+
+    scanner = PickupPersonCropScanner(model_loader=lambda _path: ModelWithoutPerson())
+    assert _scan_test_pickup(scanner) == []
+    assert scanner.summary()["loaded"] is False
+    assert scanner.summary()["failure_code"] == "person_class_missing"
+
+
 class _Box:
     def __init__(self, xyxy, cls=0, conf=0.9):
         self.xyxy = np.asarray([xyxy], dtype=float)
@@ -40,6 +109,19 @@ class _Box:
 class _Result:
     def __init__(self, boxes):
         self.boxes = boxes
+
+
+class _PersonModel:
+    names = {0: "person"}
+
+    def predict(self, source, **_kwargs):
+        return [_Result([_Box([30, 40, 50, 100])]) for _crop in source]
+
+
+def _scan_test_pickup(scanner):
+    pickup = {"track_id": 7, "class_label": "pickup_truck", "bbox_x": 100,
+              "bbox_y": 80, "bbox_w": 100, "bbox_h": 80}
+    return scanner.scan(np.zeros((240, 320, 3), dtype=np.uint8), [pickup], timestamp_sec=1.0)
 
 
 def test_pickup_crop_scan_maps_person_box_back_to_frame_and_keeps_stable_track():
