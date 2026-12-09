@@ -679,6 +679,14 @@ button.sidebar-brand:focus-visible {
 #processProgressPanel { background: #f8fafc; }
 .bulk-check-wrap { border-right: 1px solid var(--border-color); }
 .camera-item-row .camera-item { border-left: 0; }
+#videoList .camera-item, #videoList .camera-info { min-width: 0; }
+#videoList .camera-thumb { flex-shrink: 0; }
+#videoList .camera-name {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
 
 #processingJobsToggle.has-active-jobs { color: var(--brand-accent); }
 .processing-jobs-drawer { width: min(430px, 100vw); }

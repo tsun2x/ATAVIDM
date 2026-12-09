@@ -120,7 +120,9 @@
                                 <li><hr class="dropdown-divider"></li>
                                 <li><button class="dropdown-item" type="button" data-action="reprocess">Reprocess</button></li>
                                 <li><button class="dropdown-item" type="button" data-action="remove_results">Remove Processing Results</button></li>
+                                {% if user_role == 'admin' %}
                                 <li><button class="dropdown-item text-danger" type="button" data-action="delete_video">Delete Video Permanently</button></li>
+                                {% endif %}
                             </ul>
                         </div>
                         <button class="btn btn-sm btn-danger d-none" id="btnProcessVideo">
@@ -236,7 +238,7 @@
 
         <div class="card card-panel mb-4">
             <div class="card-header d-flex justify-content-between align-items-center gap-2">
-                <h5 class="card-title mb-0"><i class="bi bi-collection-play me-2"></i>Uploaded Videos</h5>
+                <h5 class="card-title mb-0" id="uploadedVideosHeading" tabindex="-1"><i class="bi bi-collection-play me-2"></i>Uploaded Videos</h5>
                 <div class="d-flex align-items-center gap-2">
                     {% if user_role == 'admin' %}
                     <form method="get" action="{{ url_for('live_monitor') }}" class="d-flex align-items-center gap-2">
@@ -270,21 +272,28 @@
                                    {% if not (vid.has_annotation and vid.status in ['ready','processed']) %}disabled{% endif %}
                                    aria-label="Select {{ vid.filename }}">
                         </label>
-                        <button class="camera-item flex-grow-1" data-video='{{ vid | tojson }}'>
+                        <button type="button" class="camera-item flex-grow-1" data-video='{{ vid | tojson }}'>
                             <div class="camera-thumb">
                                 <img src="{{ url_for('static', filename='images/camera_thumb.svg') }}" alt="">
                                 <span class="cam-status-dot {% if vid.processed %}online{% else %}offline{% endif %}"></span>
                             </div>
                             <div class="camera-info">
-                                <span class="camera-name">{{ vid.filename }}</span>
+                                <span class="camera-name" title="{{ vid.filename }}">{{ vid.filename }}</span>
                                 <span class="camera-location video-status-label" data-db-id="{{ vid.db_id }}">{{ vid.condition|title }} · {{ vid.status|title }}</span>
                             </div>
                             <i class="bi bi-chevron-right"></i>
                         </button>
+                        {% if user_role == 'admin' %}
+                        <div class="d-flex flex-shrink-0 align-items-center pe-2 border-bottom">
+                            <button type="button" class="btn btn-sm btn-outline-danger video-delete-button"
+                                    aria-label="Delete {{ vid.filename }}" title="Delete video">
+                                <i class="bi bi-trash" aria-hidden="true"></i>
+                            </button>
+                        </div>
+                        {% endif %}
                     </div>
-                    {% else %}
-                    <div class="text-center text-muted small py-4">No videos uploaded yet.</div>
                     {% endfor %}
+                    <div id="uploadedVideosEmpty" class="text-center text-muted small py-4{% if videos %} d-none{% endif %}">No videos uploaded yet.</div>
                 </div>
             </div>
         </div>
@@ -482,15 +491,20 @@
 </div>
 
 <!-- Delete confirmation modal -->
-<div class="modal fade" id="deleteVideoModal" tabindex="-1" aria-hidden="true">
-    <div class="modal-dialog">
+{% if user_role == 'admin' %}
+<div class="modal" id="deleteVideoModal" tabindex="-1" aria-hidden="true" aria-labelledby="deleteVideoLabel" aria-describedby="deleteVideoDescription">
+    <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
         <div class="modal-content">
             <div class="modal-header">
-                <h5 class="modal-title text-danger">Delete Video Permanently</h5>
+                <h5 class="modal-title text-danger" id="deleteVideoLabel">Delete Video Permanently</h5>
                 <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
             <div class="modal-body">
-                <p>This permanently deletes the source video, reference frame, annotated outputs, and dependent results.</p>
+                <p id="deleteVideoDescription">This permanently deletes the source video, reference frame, annotated outputs, and dependent results.</p>
+                <label for="deleteVideoConfirmInput" class="form-label">Type this filename to confirm</label>
+                <p class="fw-semibold text-break" id="deleteVideoFilename"></p>
+                <input type="text" class="form-control mb-3" id="deleteVideoConfirmInput" autocomplete="off"
+                       autocapitalize="off" spellcheck="false" aria-describedby="deleteVideoFilename">
                 <div class="form-check border border-danger-subtle rounded p-3 ps-5 mb-3">
                     <input class="form-check-input" type="checkbox" id="deleteConfirmedDependents">
                     <label class="form-check-label" for="deleteConfirmedDependents">
@@ -498,17 +512,16 @@
                     </label>
                     <div class="form-text text-danger">Required only when confirmed violations exist. Report references still block deletion.</div>
                 </div>
-                <p class="mb-2">Type the filename to confirm:</p>
-                <p class="fw-semibold" id="deleteVideoFilename">—</p>
-                <input type="text" class="form-control" id="deleteVideoConfirmInput" autocomplete="off" aria-label="Confirm filename">
+                <div class="alert alert-danger mb-0 d-none" id="deleteVideoError" role="alert"></div>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
-                <button type="button" class="btn btn-danger" id="btnConfirmDeleteVideo">Delete Permanently</button>
+                <button type="button" class="btn btn-danger" id="btnConfirmDeleteVideo" disabled>Delete Permanently</button>
             </div>
         </div>
     </div>
 </div>
+{% endif %}
 {% endblock %}
 
 {% block extra_js %}

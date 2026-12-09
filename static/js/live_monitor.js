@@ -25,6 +25,11 @@
     const videoActionsDropdown = document.getElementById("videoActionsDropdown");
     const btnProcessSelected = document.getElementById("btnProcessSelected");
     const btnCancelProcessing = document.getElementById("btnCancelProcessing");
+    const deleteModal = document.getElementById("deleteVideoModal");
+    const deleteInput = document.getElementById("deleteVideoConfirmInput");
+    const deleteConfirmedDependents = document.getElementById("deleteConfirmedDependents");
+    const confirmDeleteButton = document.getElementById("btnConfirmDeleteVideo");
+    const deleteError = document.getElementById("deleteVideoError");
 
     const CrossingSummary = window.TavidmCrossingSummary;
     const crossingPanel = document.getElementById("crossingSummaryPanel");
@@ -41,6 +46,8 @@
     let mediaMode = "reference";
     let watchingLive = false;
     let pendingDeleteVideo = null;
+    let deleteTrigger = null;
+    let deletingVideo = false;
     const MAX_CAMERA_RECONNECT_ATTEMPTS = 24;
     const cameraReconnect = window.TAVIDMCameraReconnect.create(MAX_CAMERA_RECONNECT_ATTEMPTS);
     const cameraReconnectUI = window.TAVIDMLiveCameraReconnectUI.create(cameraReconnect, {
@@ -255,9 +262,6 @@
             if (action === "preview_annotated" || action === "download_annotated") {
                 show = !!video.annotated_video_ready;
             }
-            if (action === "delete_video") {
-                show = (window.TAVIDM_USER_ROLE || "") === "admin";
-            }
             if (action === "edit_annotation") {
                 show = !!video.has_annotation && !video.processing;
             }
@@ -425,10 +429,17 @@
 
     videoList?.addEventListener("click", function (e) {
         if (e.target.closest(".bulk-check-wrap")) return;
-        const btn = e.target.closest(".camera-item");
+        const deleteButton = e.target.closest(".video-delete-button");
+        const btn = deleteButton
+            ? deleteButton.closest(".camera-item-row").querySelector(".camera-item")
+            : e.target.closest(".camera-item");
         if (!btn || !btn.dataset.video) return;
         let video;
         try { video = JSON.parse(btn.dataset.video); } catch (err) { return; }
+        if (deleteButton) {
+            openDeleteVideo(video, deleteButton);
+            return;
+        }
         selectVideo(video, btn);
     });
 
@@ -793,43 +804,94 @@
                     showToast("Results Removed", "Video is ready to process again.", "success");
                 });
         } else if (action === "delete_video") {
-            pendingDeleteVideo = activeVideo;
-            document.getElementById("deleteVideoFilename").textContent = activeVideo.filename;
-            document.getElementById("deleteVideoConfirmInput").value = "";
-            document.getElementById("deleteConfirmedDependents").checked = false;
-            bootstrap.Modal.getOrCreateInstance(document.getElementById("deleteVideoModal")).show();
+            openDeleteVideo(activeVideo, videoActionsDropdown.querySelector(".dropdown-toggle"));
         }
     });
 
-    document.getElementById("btnConfirmDeleteVideo")?.addEventListener("click", function () {
-        if (!pendingDeleteVideo) return;
-        const typed = document.getElementById("deleteVideoConfirmInput").value;
-        const deleteConfirmed = document.getElementById("deleteConfirmedDependents").checked;
-        fetch("/api/videos/" + pendingDeleteVideo.db_id, {
-            method: "DELETE",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                confirm_filename: typed,
-                delete_confirmed_dependents: deleteConfirmed,
-            }),
-        })
-            .then(function (r) { return r.json().then(function (j) { return { status: r.status, j: j }; }); })
-            .then(function (res) {
-                if (res.status === 409 || !res.j.success) {
-                    showToast("Cannot Delete", res.j.error || "Delete blocked.", "warning");
-                    return;
-                }
-                bootstrap.Modal.getOrCreateInstance(document.getElementById("deleteVideoModal")).hide();
-                const deletedName = pendingDeleteVideo.filename;
-                showToast("Deleted", deletedName + " removed.", "success");
-                const row = videoList?.querySelector('[data-video*="\\"db_id\\": ' + pendingDeleteVideo.db_id + '"]')
-                    || videoList?.querySelector('input.bulk-video-check[value="' + pendingDeleteVideo.db_id + '"]')?.closest(".camera-item-row");
-                row?.remove();
-                clearActive();
-                document.getElementById("deleteConfirmedDependents").checked = false;
-                pendingDeleteVideo = null;
-                refreshBulkButton();
+    function openDeleteVideo(video, trigger) {
+        if (!deleteModal || pendingDeleteVideo) return;
+        pendingDeleteVideo = { dbId: video.db_id, filename: video.filename };
+        deleteTrigger = trigger;
+        document.getElementById("deleteVideoFilename").textContent = video.filename;
+        deleteInput.value = "";
+        deleteConfirmedDependents.checked = false;
+        deleteError.classList.add("d-none");
+        updateDeleteConfirmation();
+        bootstrap.Modal.getOrCreateInstance(deleteModal).show();
+    }
+
+    function updateDeleteConfirmation() {
+        confirmDeleteButton.disabled = deletingVideo || !pendingDeleteVideo ||
+            deleteInput.value !== pendingDeleteVideo.filename;
+    }
+
+    deleteInput?.addEventListener("input", updateDeleteConfirmation);
+    deleteModal?.addEventListener("shown.bs.modal", function () { deleteInput.focus(); });
+    deleteModal?.addEventListener("hide.bs.modal", function (event) {
+        if (deletingVideo) event.preventDefault();
+    });
+    deleteModal?.addEventListener("hidden.bs.modal", function () {
+        pendingDeleteVideo = null;
+        updateDeleteConfirmation();
+        if (deleteTrigger?.isConnected) deleteTrigger.focus();
+        deleteTrigger = null;
+    });
+
+    confirmDeleteButton?.addEventListener("click", async function () {
+        updateDeleteConfirmation();
+        if (confirmDeleteButton.disabled) return;
+        const { dbId, filename } = pendingDeleteVideo;
+        deletingVideo = true;
+        updateDeleteConfirmation();
+        deleteError.classList.add("d-none");
+        deleteInput.disabled = true;
+        deleteConfirmedDependents.disabled = true;
+        confirmDeleteButton.textContent = "Deleting…";
+        let result;
+        try {
+            const response = await fetch("/api/videos/" + dbId, {
+                method: "DELETE",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    confirm_filename: filename,
+                    delete_confirmed_dependents: deleteConfirmedDependents.checked,
+                }),
             });
+            const payload = await response.json();
+            if (response.ok && payload.success) result = payload;
+            else deleteError.textContent = payload.error || "Could not delete this video.";
+        } catch (error) {
+            deleteError.textContent = "Could not verify the deletion. Refresh Uploaded Videos to check before retrying.";
+        } finally {
+            deletingVideo = false;
+            deleteInput.disabled = false;
+            deleteConfirmedDependents.disabled = false;
+            confirmDeleteButton.textContent = "Delete Permanently";
+            updateDeleteConfirmation();
+        }
+        if (!result) {
+            deleteError.classList.remove("d-none");
+            return;
+        }
+
+        if (activeVideo?.db_id === dbId) {
+            clearActive();
+            activeSourceName.textContent = "Select a camera or video";
+            sourceMeta.textContent = "—";
+            feedStatus.textContent = "No source selected";
+        }
+        const row = findVideoButton(dbId)?.closest(".camera-item-row");
+        const nextRow = row?.nextElementSibling?.classList.contains("camera-item-row")
+            ? row.nextElementSibling : row?.previousElementSibling;
+        deleteTrigger = nextRow?.querySelector(".camera-item") || document.getElementById("uploadedVideosHeading");
+        row?.remove();
+        document.getElementById("uploadedVideosEmpty").classList.toggle("d-none", !!videoList.querySelector(".camera-item-row"));
+        refreshBulkButton();
+        bootstrap.Modal.getOrCreateInstance(deleteModal).hide();
+        const message = filename + " removed.";
+        showToast("Video Deleted",
+            result.cleanup_warning ? message + " " + result.cleanup_warning : message,
+            result.cleanup_warning ? "warning" : "success");
     });
 
     function openHistory(videoId) {
