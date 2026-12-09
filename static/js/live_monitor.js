@@ -674,9 +674,7 @@
             const checked = enabled.has(v.name);
             const badge = !v.toggleable
                 ? '<span class="badge bg-secondary-subtle text-secondary ms-2">planned</span>'
-                : (v.implemented
-                    ? '<span class="badge bg-success-subtle text-success ms-2">implemented</span>'
-                    : '<span class="badge bg-warning-subtle text-warning ms-2">partial</span>');
+                : "";
             let reason = "";
             if (!v.toggleable) reason = "Planned — cannot be enabled yet.";
             else if (!v.implemented) reason = "Partial / model-dependent capability.";
