@@ -61,12 +61,50 @@
 
     refreshBulkControls();
 
+    const leadActions = "[data-pickup-outcome], [data-pickup-send], [data-pickup-delete]";
+
+    async function deleteLead(card, button, status) {
+        const id = button.dataset.pickupDelete;
+        const confirmId = window.prompt(
+            `Type ${id} to delete this lead from Pickup Review. Evidence and linked violation records are kept.`
+        );
+        if (confirmId === null) return;
+        if (confirmId !== id) {
+            status.textContent = "The pickup lead ID did not match.";
+            return;
+        }
+        const actions = card.querySelectorAll(leadActions);
+        actions.forEach((action) => { action.disabled = true; });
+        status.textContent = "Deleting lead…";
+        try {
+            const response = await fetch(`/api/pickup-detail-review/${card.dataset.candidateId}`, {
+                method: "DELETE",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    confirm_id: confirmId,
+                    expected_outcome: card.dataset.outcome,
+                    expected_processing_run_id: Number(card.dataset.processingRunId) || null
+                })
+            });
+            const result = await response.json().catch(() => null);
+            if (!response.ok || !result?.success) throw new Error(result?.error || "Could not delete this lead.");
+            window.location.reload();
+        } catch (error) {
+            status.textContent = error.message;
+            actions.forEach((action) => { action.disabled = false; });
+        }
+    }
+
     document.addEventListener("click", async (event) => {
-        const button = event.target.closest("[data-pickup-outcome], [data-pickup-send]");
+        const button = event.target.closest(leadActions);
         if (!button) return;
         const card = button.closest(".pickup-review-item");
         if (!card) return;
         const status = card.querySelector("[data-save-status]");
+        if (button.hasAttribute("data-pickup-delete")) {
+            await deleteLead(card, button, status);
+            return;
+        }
         const notes = card.querySelector("textarea");
         const outcome = button.dataset.pickupOutcome;
         const sending = button.hasAttribute("data-pickup-send");
@@ -80,7 +118,7 @@
             if (status) status.textContent = "Shorten the notes before saving this outcome.";
             return;
         }
-        const actions = card.querySelectorAll("[data-pickup-outcome], [data-pickup-send]");
+        const actions = card.querySelectorAll(leadActions);
         actions.forEach((action) => { action.disabled = true; });
         if (status) status.textContent = sending ? "Sending evidence…" : "Saving review outcome…";
         try {

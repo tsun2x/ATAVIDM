@@ -75,7 +75,7 @@ def send_pickup_to_review(
         reviewer = adapter.get_user(reviewer_id)
         if not reviewer or not reviewer["is_active"] or reviewer["role"] not in ("admin", "enforcer"):
             raise PermissionError("Your account cannot send pickup evidence to Violation Review.")
-        lead = adapter.get_pickup_detail_candidate(candidate_id)
+        lead = adapter.get_pickup_detail_candidate(candidate_id, include_deleted=False)
         if lead is None:
             raise PickupHandoffNotFound("Pickup candidate not found.")
         if lead["video_id"] is None:

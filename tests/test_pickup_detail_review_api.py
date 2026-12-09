@@ -420,6 +420,67 @@ def test_reprocessing_same_occurrence_preserves_original_pending_review(pickup_c
     assert len(db.list_review_items_for_video(video_id, status=None)) == 1
 
 
+def test_admin_can_delete_pickup_lead_without_discarding_handoff(pickup_candidate, monkeypatch):
+    from pathlib import Path
+
+    client, db, video_id, candidate_id = pickup_candidate
+    lead = db.get_pickup_detail_candidate(candidate_id)
+    monkeypatch.setattr("core.plate_runtime.queue_detail_review_ocr", lambda *args, **kwargs: None)
+    sent = _send_pickup(client, db, candidate_id)
+    assert sent.status_code == 201
+    review_id = sent.json["review_id"]
+    url = f"/api/pickup-detail-review/{candidate_id}"
+    confirmation = {
+        "confirm_id": f"PU-{candidate_id:05d}",
+        "expected_outcome": "reviewed",
+        "expected_processing_run_id": lead["processing_run_id"],
+    }
+    assert b"data-pickup-delete" not in client.get("/pickup-detail-review?outcome=all").data
+    assert client.delete(url, json=confirmation).status_code == 403
+    client.post("/login", data={"username": "admin", "password": "PickupTestPass#2046"})
+    assert b"data-pickup-delete" in client.get("/pickup-detail-review?outcome=all").data
+    assert client.delete(url, json=confirmation, headers={"Origin": "https://unrelated.invalid"}).status_code == 403
+    assert client.delete(url, json={**confirmation, "confirm_id": "wrong"}).status_code == 400
+    assert client.delete(url, json={**confirmation, "expected_outcome": "pending"}).status_code == 409
+    assert client.delete(url, json=confirmation).status_code == 200
+    assert client.delete(url, json=confirmation).status_code == 404
+    assert client.get("/api/pickup-detail-review?outcome=all").json["total"] == 0
+    assert client.post(f"{url}/outcome", json={"outcome": "uncertain"}).status_code == 404
+    assert _send_pickup(client, db, candidate_id, expected_outcome="reviewed").status_code == 404
+    assert db.get_review_item(review_id)["status"] == "pending"
+    assert Path(json.loads(lead["frames_json"])[0]["scene_path"]).is_file()
+    assert db.get_pickup_detail_candidate(candidate_id) is not None
+    [audit] = db.list_system_audit_events(event_type="pickup_detail_lead_deleted")
+    assert json.loads(audit["detail_json"])["candidate_id"] == candidate_id
+
+    next_run = db.create_processing_run(video_id, "[]")
+    db.finish_processing_run(next_run)
+    payload = {key: lead[key] for key in (
+        "video_id", "pickup_track_id", "person_track_id", "pickup_identity_epoch", "person_identity_epoch",
+        "occurrence_key", "selector_version", "timestamp_sec", "episode_start_sec", "frame_number",
+        "source_width", "source_height", "frame_count", "frames_json", "association_json", "size_bytes",
+    )}
+    assert db.upsert_pickup_detail_candidate(
+        **payload, run_key=f"run_{next_run}", processing_run_id=next_run,
+    ) == candidate_id
+    assert client.get("/api/pickup-detail-review?outcome=all").json["total"] == 0
+
+
+def test_deleted_pending_pickup_lead_is_excluded_from_badge_count(pickup_candidate):
+    client, db, _video_id, candidate_id = pickup_candidate
+    lead = db.get_pickup_detail_candidate(candidate_id)
+    client.post("/login", data={"username": "admin", "password": "PickupTestPass#2046"})
+    assert client.get("/api/pickup-detail-review").json["pending"] == 1
+    response = client.delete(f"/api/pickup-detail-review/{candidate_id}", json={
+        "confirm_id": f"PU-{candidate_id:05d}",
+        "expected_outcome": "pending",
+        "expected_processing_run_id": lead["processing_run_id"],
+    })
+    assert response.status_code == 200
+    data = client.get("/api/pickup-detail-review").json
+    assert data["total"] == data["pending"] == 0
+
+
 def test_simultaneous_approvals_share_one_review_then_standard_decision_can_confirm(pickup_candidate):
     from concurrent.futures import ThreadPoolExecutor
 

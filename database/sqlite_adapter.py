@@ -7775,6 +7775,10 @@ def count_motorcycle_detail_by_state(
 
 
 PICKUP_DETAIL_HUMAN_OUTCOMES = frozenset({"pending", "reviewed", "dismissed", "uncertain"})
+_DELETED_PICKUP_LEAD_IDS = """SELECT json_extract(detail_json, '$.candidate_id')
+                             FROM system_audit_events
+                             WHERE event_type = 'pickup_detail_lead_deleted'
+                               AND json_type(detail_json, '$.candidate_id') = 'integer'"""
 
 
 def upsert_pickup_detail_candidate(
@@ -7854,17 +7858,41 @@ def upsert_pickup_detail_candidate(
         return int(row["id"])
 
 
-def get_pickup_detail_candidate(candidate_id: int) -> dict[str, Any] | None:
+def get_pickup_detail_candidate(
+    candidate_id: int, *, include_deleted: bool = True,
+) -> dict[str, Any] | None:
+    visible = "" if include_deleted else f"AND c.id NOT IN ({_DELETED_PICKUP_LEAD_IDS})"
     with db_session() as conn:
         row = conn.execute(
-            """SELECT c.*, u.username AS reviewer_username,
+            f"""SELECT c.*, u.username AS reviewer_username,
                       u.full_name AS reviewer_full_name
                FROM pickup_detail_candidates c
                LEFT JOIN users u ON u.id = c.reviewed_by
-               WHERE c.id = ?""",
+               WHERE c.id = ? {visible}""",
             (int(candidate_id),),
         ).fetchone()
         return _row_to_dict(row)
+
+
+def delete_pickup_detail_candidate(
+    candidate_id: int, *, actor_user_id: int, expected_outcome: str,
+    expected_processing_run_id: int | None,
+) -> str:
+    """Remove a lead from the queue while retaining evidence used by linked reviews."""
+    with review_write_transaction():
+        row = get_pickup_detail_candidate(candidate_id, include_deleted=False)
+        if row is None:
+            return "missing"
+        if row["human_outcome"] != expected_outcome or row["processing_run_id"] != expected_processing_run_id:
+            return "stale"
+        insert_system_audit_event("pickup_detail_lead_deleted", detail={
+            "candidate_id": candidate_id,
+            "video_id": row["video_id"],
+            "processing_run_id": row["processing_run_id"],
+            "previous_outcome": row["human_outcome"],
+            "actor_user_id": actor_user_id,
+        })
+        return "deleted"
 
 
 def list_pickup_detail_handoffs(candidate_ids: list[int]) -> dict[int, dict[str, Any]]:
@@ -7902,7 +7930,7 @@ def list_pickup_detail_candidates(
 ) -> tuple[list[dict[str, Any]], int]:
     if human_outcome is not None and human_outcome not in PICKUP_DETAIL_HUMAN_OUTCOMES:
         raise ValueError(f"Unknown human outcome '{human_outcome}'.")
-    clauses: list[str] = []
+    clauses = [f"c.id NOT IN ({_DELETED_PICKUP_LEAD_IDS})"]
     params: list[Any] = []
     if human_outcome is not None:
         clauses.append("c.human_outcome = ?")
@@ -7915,7 +7943,7 @@ def list_pickup_detail_candidates(
     )
     clauses.extend(ownership)
     params.extend(ownership_params)
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where = "WHERE " + " AND ".join(clauses)
     limit = min(100, max(1, int(per_page)))
     offset = max(0, int(page) - 1) * limit
     with db_session() as conn:
@@ -7941,7 +7969,9 @@ def count_pickup_detail_pending(
     ownership, params = _video_owner_scope_sql(
         "pickup_detail_candidates", owner_user_id=owner_user_id, uploader_id=uploader_id
     )
-    where = " AND ".join(["human_outcome = 'pending'", *ownership])
+    where = " AND ".join([
+        "human_outcome = 'pending'", f"id NOT IN ({_DELETED_PICKUP_LEAD_IDS})", *ownership,
+    ])
     with db_session() as conn:
         row = conn.execute(
             f"SELECT COUNT(*) AS n FROM pickup_detail_candidates WHERE {where}", params
@@ -7963,17 +7993,18 @@ def record_pickup_detail_review(
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with db_session() as conn:
         cursor = conn.execute(
-            """UPDATE pickup_detail_candidates
+            f"""UPDATE pickup_detail_candidates
                SET human_outcome = ?, reviewed_by = ?, reviewed_at = ?,
                    reviewer_notes = ?, updated_at = ?
-               WHERE id = ? AND human_outcome = ?""",
+               WHERE id = ? AND human_outcome = ? AND id NOT IN ({_DELETED_PICKUP_LEAD_IDS})""",
             (outcome, int(reviewed_by) if reviewed_by is not None else None,
              now, normalized_notes, now, int(candidate_id), expected_outcome),
         )
         if cursor.rowcount:
             return True
         row = conn.execute(
-            "SELECT human_outcome FROM pickup_detail_candidates WHERE id = ?",
+            f"""SELECT human_outcome FROM pickup_detail_candidates
+                WHERE id = ? AND id NOT IN ({_DELETED_PICKUP_LEAD_IDS})""",
             (int(candidate_id),),
         ).fetchone()
         return bool(row and row["human_outcome"] == outcome)

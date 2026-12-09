@@ -4266,10 +4266,38 @@ def api_send_pickup_to_review(candidate_id: int):
     return jsonify({"success": True, **result}), 200 if result["idempotent"] else 201
 
 
+@app.delete("/api/pickup-detail-review/<int:candidate_id>")
+@auth.role_required("admin")
+def api_delete_pickup_detail(candidate_id: int):
+    origin = request.headers.get("Origin")
+    if (origin is not None and origin != request.host_url.rstrip("/")) or request.headers.get("Sec-Fetch-Site") == "cross-site":
+        return jsonify({"success": False, "error": "Delete pickup leads from the Pickup Review page."}), 403
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or payload.get("confirm_id") != f"PU-{candidate_id:05d}":
+        return jsonify({"success": False, "error": "Type the exact pickup lead ID to confirm deletion."}), 400
+    expected_outcome = payload.get("expected_outcome")
+    expected_run = payload.get("expected_processing_run_id")
+    if (
+        expected_outcome not in ("pending", "reviewed", "dismissed", "uncertain")
+        or "expected_processing_run_id" not in payload
+        or (expected_run is not None and (type(expected_run) is not int or expected_run < 1))
+    ):
+        return jsonify({"success": False, "error": "Reload this lead before deleting it."}), 400
+    result = db.delete_pickup_detail_candidate(
+        candidate_id, actor_user_id=auth.current_user()["id"],
+        expected_outcome=expected_outcome, expected_processing_run_id=expected_run,
+    )
+    if result == "missing":
+        return jsonify({"success": False, "error": "Pickup lead not found."}), 404
+    if result == "stale":
+        return jsonify({"success": False, "error": "This lead changed. Reload it before deleting."}), 409
+    return jsonify({"success": True})
+
+
 @app.route("/api/pickup-detail-review/<int:candidate_id>/outcome", methods=["POST"])
 @auth.role_required("enforcer")
 def api_pickup_detail_outcome(candidate_id: int):
-    row = db.get_pickup_detail_candidate(candidate_id)
+    row = db.get_pickup_detail_candidate(candidate_id, include_deleted=False)
     if row is None or not _accessible_video_link(row.get("video_id")):
         return jsonify({"success": False, "error": "Pickup candidate not found."}), 404
     payload = request.get_json(silent=True) or {}

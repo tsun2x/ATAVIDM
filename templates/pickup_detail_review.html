@@ -100,6 +100,10 @@
                 <button type="button" class="btn btn-sm btn-outline-primary" data-pickup-send
                         {% if not item.can_send %}hidden{% endif %}>Send to Violation Review</button>
                 {% endif %}
+                {% if current_user.role == 'admin' %}
+                <button type="button" class="btn btn-sm btn-outline-danger" data-pickup-delete="{{ item.display_id }}"
+                        aria-label="Delete lead {{ item.display_id }}">Delete lead</button>
+                {% endif %}
             </div>
         </div>
         <p class="small mt-2 mb-0" data-handoff {% if not item.sent_to_review %}hidden{% endif %}>
