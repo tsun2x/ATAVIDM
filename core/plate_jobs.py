@@ -160,6 +160,7 @@ class PlateCropSample:
     nbytes: int = 0
     reserved: bool = False
     vehicle_crop_ref: dict[str, Any] | None = None
+    selection_score: float = 0.0
 
     def key(self) -> str:
         return self.sample_id
@@ -227,6 +228,7 @@ class PlateObservation:
     rejection_reasons: list[str] = field(default_factory=list)
     case_id: int | None = None
     finished: bool = False
+    last_sampled_sec: float | None = None
 
     def observation_key(self) -> tuple[Any, ...]:
         return (
@@ -246,14 +248,11 @@ class PlateObservation:
             return False
         if now_monotonic > self.deadline(float(bounds["collection_window_sec"])):
             return False
-        if len(self.samples) >= int(bounds["max_crops_per_observation"]):
-            return False
         rate = float(bounds["sample_fps"])
         if rate <= 0:
             return False
-        if self.samples:
-            last = self.samples[-1].timestamp_sec
-            if (float(timestamp_sec) - last) < (1.0 / rate) - 1e-6:
+        if self.last_sampled_sec is not None:
+            if (float(timestamp_sec) - self.last_sampled_sec) < (1.0 / rate) - 1e-6:
                 return False
         return True
 
@@ -740,7 +739,8 @@ def select_primary_candidate(candidates: Sequence[PlateCandidate]) -> PlateCandi
     Reads are grouped by their *declared* presentation normalization. The group
     supported by the most distinct sampled frames wins; ties break on the
     highest mean uncalibrated OCR score, then on the lower candidate id.
-    Agreement only ranks candidates - it never edits or merges raw text.
+    The clearest accepted crop represents the winning group. Agreement never
+    edits or merges raw text.
     """
     readable = [c for c in candidates if c.ocr_raw]
     if not readable:
@@ -757,7 +757,28 @@ def select_primary_candidate(candidates: Sequence[PlateCandidate]) -> PlateCandi
         ),
     )
     best = ranked[0][1]
-    return sorted(best, key=lambda c: c.candidate_id)[0]
+    return min(best, key=lambda c: (-_plate_image_score(getattr(c, "quality", {})), c.candidate_id))
+
+
+def _plate_image_score(quality: Mapping[str, Any]) -> float:
+    width = quality.get("plate_width_px") or 0
+    height = quality.get("plate_height_px") or 0
+    sharpness = quality.get("laplacian_variance") or 0
+    return float(width * height * sharpness / (sharpness + 100.0))
+
+
+def _vehicle_crop_score(crop: np.ndarray) -> float:
+    """Rank vehicle pixels before the worker can locate the actual plate."""
+    import cv2
+
+    height, width = crop.shape[:2]
+    scale = min(1.0, 320.0 / max(width, height))
+    if scale < 1.0:
+        crop = cv2.resize(crop, (max(1, round(width * scale)), max(1, round(height * scale))),
+                          interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    sharpness = float(cv2.Laplacian(gray, cv2.CV_32F).var())
+    return width * height * (0.25 + 0.75 * sharpness / (sharpness + 100.0))
 
 
 # ----------------------------------------------------------------------
@@ -859,6 +880,9 @@ class PlateObservationCollector:
         for review_id, observation in snapshot:
             if observation.finished:
                 continue
+            if now > observation.deadline(float(self.settings.bounds["collection_window_sec"])):
+                ready.append(observation)
+                continue
             match = None
             for tid, epoch, det in boxes:
                 if tid != int(observation.track_id):
@@ -888,19 +912,37 @@ class PlateObservationCollector:
                 observation.rejection_reasons.append("vehicle_overlap_ambiguous")
                 continue
             if not observation.allow_sample(float(timestamp_sec), now, self.settings.bounds):
-                if now > observation.deadline(float(self.settings.bounds["collection_window_sec"])):
-                    ready.append(observation)
                 continue
+            observation.last_sampled_sec = float(timestamp_sec)
 
             crop, rect = crop_from_box(frame, vehicle_box)
             if crop is None or crop.size == 0:
                 observation.rejection_reasons.append("vehicle_crop_unavailable")
                 ready.append(observation)
                 continue
+            score = _vehicle_crop_score(crop)
+            weakest = None
+            if len(observation.samples) >= int(self.settings.bounds["max_crops_per_observation"]):
+                weakest = min(observation.samples, key=lambda sample: (
+                    sample.selection_score, -sample.timestamp_sec
+                ))
+                if score <= weakest.selection_score:
+                    continue
             nbytes = int(crop.nbytes)
-            if not self.worker.memory.try_reserve(nbytes):
+            previous_bytes = weakest.nbytes if weakest is not None else 0
+            extra_bytes = max(0, nbytes - previous_bytes)
+            if not self.worker.memory.try_reserve(extra_bytes):
                 self.memory_rejections += 1
                 observation.rejection_reasons.append("retained_crop_memory_budget_exhausted")
+                observation.truncated["collection"] = True
+                if weakest is None:
+                    ready.append(observation)
+                continue
+            try:
+                # A retained view would hold the entire source frame in memory.
+                image = crop.copy()
+            except MemoryError:
+                self.worker.memory.release(extra_bytes)
                 observation.truncated["collection"] = True
                 ready.append(observation)
                 continue
@@ -916,14 +958,16 @@ class PlateObservationCollector:
                 crop_origin=(rect[0], rect[1]),
                 crop_width=int(crop.shape[1]),
                 crop_height=int(crop.shape[0]),
-                image=crop,
+                image=image,
                 nbytes=nbytes,
                 reserved=True,
+                selection_score=score,
             )
+            if weakest is not None:
+                observation.samples.remove(weakest)
+                self.worker.memory.release(max(0, previous_bytes - nbytes))
             observation.samples.append(sample)
             self.samples_collected += 1
-            if len(observation.samples) >= int(self.settings.bounds["max_crops_per_observation"]):
-                ready.append(observation)
 
         for observation in ready:
             self._finish(observation, PlateAttemptOutcome.QUEUED, None)

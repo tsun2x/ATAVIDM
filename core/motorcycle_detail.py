@@ -52,7 +52,7 @@ logger = logging.getLogger(__name__)
 
 # Selector identity: part of the candidate dedup key. Bump when the selection
 # policy changes in a way that should produce distinct candidates.
-DETAIL_SELECTOR_VERSION = "md-1.0"
+DETAIL_SELECTOR_VERSION = "md-1.1"
 
 # --- Bounds (memory, queue, disk, candidate count) -------------------------
 MAX_FRAMES_PER_OCCURRENCE = 2
@@ -60,6 +60,7 @@ MAX_ACTIVE_OCCURRENCES = 24
 MAX_CANDIDATES_PER_RUN = 120
 MAX_SCORED_FRAMES_PER_OCCURRENCE = 60
 MAX_EVIDENCE_WRITES_PER_OCCURRENCE = 6
+MAX_DEFERRED_FRAME_BYTES = 1024 * 1024
 # Non-motorcycle tracks (cars, people, helmets, ...) are tracked only so a
 # class change on a motorcycle ID is still detected. They get their own, larger
 # budget and can therefore never evict a motorcycle occurrence.
@@ -78,12 +79,12 @@ PAD_BOTTOM_FRAC = 0.12
 MAX_SCAN_SCALE = 3.0
 
 SCORE_WEIGHTS: dict[str, float] = {
-    "visibility": 0.20,
+    "visibility": 0.15,
     "sharpness": 0.22,
-    "size": 0.16,
+    "size": 0.26,
     "clipping": 0.14,
     "occlusion": 0.14,
-    "viewpoint": 0.14,
+    "viewpoint": 0.09,
 }
 
 # --- Association heuristics -------------------------------------------------
@@ -1434,6 +1435,8 @@ class _OccurrenceSlots:
     scored: int = 0
     writes: int = 0
     closed: bool = False
+    last_scored_sec: float = -math.inf
+    deferred: tuple[_FrameSlot, _FrameSlot, Any] | None = None
 
     def worst(self) -> _FrameSlot | None:
         if len(self.slots) < MAX_FRAMES_PER_OCCURRENCE:
@@ -1454,7 +1457,8 @@ class MotorcycleDetailCollector:
 
     Only already-processed frames are scored, and only frames carrying a
     ``motorcycle`` detection with a ByteTrack ID are considered. Evidence is
-    written the moment a frame wins a slot (so memory holds paths, not frames),
+    written as frames win slots. A bounded JPEG lets a later close-up compete
+    for the final write after the initial scoring or write budget is reached,
     at most ``MAX_FRAMES_PER_OCCURRENCE`` frames per occurrence, at most
     ``max_candidates`` occurrences per run, and at most ``max_writes`` evidence
     writes per occurrence. Nothing here can create or confirm a violation.
@@ -1554,11 +1558,14 @@ class MotorcycleDetailCollector:
                 self.stats["occurrences_seen"] += 1
             if occ.closed:
                 continue
-            if occ.scored >= self.max_scored and len(occ.slots) >= MAX_FRAMES_PER_OCCURRENCE:
-                # Bounded scoring work: the slots are already full.
+            if (occ.scored >= self.max_scored
+                    and len(occ.slots) >= MAX_FRAMES_PER_OCCURRENCE
+                    and timestamp_sec - occ.last_scored_sec < MIN_FRAME_SEPARATION_SEC):
+                # After the initial burst, keep sampling at a bounded rate.
                 self.stats["scored_frames_capped"] += 1
                 continue
             occ.scored += 1
+            occ.last_scored_sec = timestamp_sec
             self.stats["frames_scored"] += 1
 
             rider = associate_rider(det, riders)
@@ -1619,6 +1626,17 @@ class MotorcycleDetailCollector:
                 self.stats[reason] += 1
                 return
 
+        defer = (
+            target is not None
+            and len(occ.slots) >= MAX_FRAMES_PER_OCCURRENCE
+            and occ.writes < self.max_writes
+            and (occ.scored > self.max_scored or occ.writes == self.max_writes - 1)
+        )
+        if defer and occ.deferred is not None:
+            previous = occ.deferred[0]
+            if (rider.rider_box is not None, score.total) <= previous.rank():
+                return
+
         scale_x, scale_y = scan_scale_for(crop, min_side=self.scan_min_side)
         slot = _FrameSlot(
             frame_index=target.frame_index if target is not None else self._free_index(occ),
@@ -1633,6 +1651,11 @@ class MotorcycleDetailCollector:
             # Only built for frames that win a slot, so context work stays bounded.
             main_context=build_main_context(det, rider, detections, crop),
         )
+        if defer:
+            ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if ok and encoded.nbytes <= MAX_DEFERRED_FRAME_BYTES:
+                occ.deferred = (slot, target, encoded)
+            return
         if not self._write_evidence(occ, slot, frame):
             self.stats["evidence_write_failures"] += 1
             return
@@ -1681,6 +1704,12 @@ class MotorcycleDetailCollector:
             if occ is None:
                 continue
             occ.closed = True
+            if occ.deferred is not None:
+                slot, target, encoded = occ.deferred
+                frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+                if frame is not None and self._write_evidence(occ, slot, frame):
+                    occ.slots[occ.slots.index(target)] = slot
+                    self.stats["frames_selected"] += 1
             self._emit(occ)
 
     def _emit(self, occ: _OccurrenceSlots) -> None:

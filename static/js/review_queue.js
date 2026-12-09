@@ -58,6 +58,26 @@ function escapePlateText(value) {
         .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
+function plateCropUrl(item, candidate) {
+    if (!candidate?.plate_crop_available || !candidate.plate_crop_name || !item.plate_machine?.attempt_id) {
+        return null;
+    }
+    return "/api/review-queue/" + encodeURIComponent(item.id) + "/plate-crop/" +
+        encodeURIComponent(item.plate_machine.attempt_id) + "/" + encodeURIComponent(candidate.plate_crop_name);
+}
+
+function renderPreferredPlateCrop(item) {
+    const machine = item.plate_machine;
+    if (!machine?.primary_candidate_id || machine.association_uncertain) return "";
+    const primary = (machine.candidates || []).find(candidate => candidate.candidate_id === machine.primary_candidate_id);
+    const url = plateCropUrl(item, primary);
+    if (!url) return "";
+    return '<section class="mt-3"><h6>Plate crop</h6><img src="' + escapePlateText(url) +
+        '" alt="Primary machine plate crop" class="evidence-preview img-fluid rounded">' +
+        '<p class="small text-muted mt-1">Frame ' + escapePlateText(primary.frame_number ?? "unavailable") +
+        ' · Machine candidate, pending human verification</p></section>';
+}
+
 function matchesReviewFilter(item, filterName) {
     const score = item && item.violation_confidence !== undefined
         ? item.violation_confidence : (item && item.confidence);
@@ -113,6 +133,7 @@ if (typeof module !== "undefined" && module.exports) {
         plateMachineStateCopy: plateMachineStateCopy,
         plateConfirmControlsAllowed: plateConfirmControlsAllowed,
         escapePlateText: escapePlateText,
+        renderPreferredPlateCrop: renderPreferredPlateCrop,
     };
 }
 
@@ -228,7 +249,8 @@ if (typeof document !== "undefined") {
             '<div class="tab-content">' +
             '<div class="tab-pane fade show active" id="rqScene" role="tabpanel"><div class="row g-3 align-items-start"><div class="col-lg-8">' + sceneImg +
             '</div><div class="col-lg-4"><h6>' + (pickup ? 'Pickup and person context crop' : 'Enlarged vehicle/object crop') + '</h6>' + vehicleImg +
-            '<p class="small text-muted mt-2">Original crop pixels are shown at a larger screen size; no missing detail is reconstructed.</p>' + preferredScene + '</div></div></div>' +
+            '<p class="small text-muted mt-2">Original crop pixels are shown at a larger screen size; no missing detail is reconstructed.</p>' +
+            '<div id="reviewPreferredPlateCrop"></div>' + preferredScene + '</div></div></div>' +
             (pickup ? '' : '<div class="tab-pane fade" id="rqRawScene" role="tabpanel">' + rawSceneImg + '<p class="small text-muted mt-2">Browser zoom does not recover missing image detail.</p></div>') +
             '<div class="tab-pane fade" id="rqVehicle" role="tabpanel">' + vehicleImg + "</div>" +
             (pickup && !item.evidence_clip_url ? '' : '<div class="tab-pane fade" id="rqClip" role="tabpanel">' + clipPane + "</div>") +
@@ -284,6 +306,8 @@ if (typeof document !== "undefined") {
 
     function renderPlateOcrLoading() {
         if (plateRescanButton) plateRescanButton.hidden = true;
+        const preview = document.getElementById("reviewPreferredPlateCrop");
+        if (preview) preview.replaceChildren();
         const panel = document.getElementById("plateOcrPanel");
         const body = document.getElementById("plateOcrBody");
         const badge = document.getElementById("plateOcrStateBadge");
@@ -381,10 +405,7 @@ if (typeof document !== "undefined") {
     }
 
     function renderCandidate(item, candidate, isPrimary, canConfirm) {
-        const cropUrl = (candidate.plate_crop_available && candidate.plate_crop_name && item.plate_machine.attempt_id)
-            ? "/api/review-queue/" + encodeURIComponent(item.id) + "/plate-crop/" +
-              encodeURIComponent(item.plate_machine.attempt_id) + "/" + encodeURIComponent(candidate.plate_crop_name)
-            : null;
+        const cropUrl = plateCropUrl(item, candidate);
         const rawText = candidate.ocr_raw === null || candidate.ocr_raw === undefined || candidate.ocr_raw === ""
             ? '<span class="text-muted">no text returned</span>'
             : '<code class="fs-6">' + escapeHtml(candidate.ocr_raw) + "</code>";
@@ -422,6 +443,8 @@ if (typeof document !== "undefined") {
     }
 
     function renderPlateOcr(item) {
+        const preview = document.getElementById("reviewPreferredPlateCrop");
+        if (preview) preview.innerHTML = renderPreferredPlateCrop(item);
         const panel = document.getElementById("plateOcrPanel");
         const body = document.getElementById("plateOcrBody");
         const badge = document.getElementById("plateOcrStateBadge");

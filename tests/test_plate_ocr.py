@@ -1586,6 +1586,30 @@ class TestBounds:
             worker.stop()
             memory.release(memory.used_bytes)
 
+    def test_clearer_late_crop_replaces_early_sample_for_same_track(self, plate_root_env, tmp_path):
+        _, _, worker, memory, collector = self._collector(
+            plate_root_env, tmp_path, max_crops_per_observation=2
+        )
+        worker.start()
+        try:
+            collector.register(
+                review_id=38, track_id=7, identity_epoch=1, violation_type="no_parking",
+                frame_number=10, timestamp_sec=0.0,
+            )
+            distant = np.full((240, 320, 3), 40, np.uint8)
+            close = make_vehicle_frame()
+            collector.observe(distant, 10, 0.0, [tracked(w=80, h=50)])
+            collector.observe(distant, 11, 0.5, [tracked(w=80, h=50)])
+            collector.observe(close, 12, 1.0, [tracked(epoch=2)])
+            collector.observe(close, 13, 1.5, [tracked()])
+            collector.flush()
+            assert drain(worker)
+            attempt = current_attempt_for_review(38)
+            assert {sample["frame_number"] for sample in attempt.data["samples"]} == {10, 13}
+        finally:
+            worker.stop()
+        assert memory.used_bytes == 0
+
     def test_collection_window_expiry(self, plate_root_env, tmp_path):
         settings, backend, worker, memory, collector = self._collector(
             plate_root_env, tmp_path, collection_window_sec=0.05
@@ -1673,10 +1697,9 @@ class TestBounds:
         settings, backend, worker, memory, collector = self._collector(
             plate_root_env, tmp_path, max_queued_jobs=1
         )
-        worker.start()
         try:
             frame = make_vehicle_frame()
-            # First job occupies the single queue slot while the worker is slow.
+            # Keep the first job queued while submitting the other two.
             for review_id in (30, 31, 32):
                 collector.register(
                     review_id=review_id,
@@ -1689,6 +1712,7 @@ class TestBounds:
                 collector.observe(frame, 11, 1.0, [tracked()])
                 collector._finish(collector._pending[review_id], None, None)
             collector.flush()
+            worker.start()
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 if all(
@@ -1986,6 +2010,24 @@ class TestOutcomes:
         assert chosen.display_text() == "ABC123"
         assert select_primary_candidate([]) is None
         assert select_primary_candidate([C("c", "", "s1", 1.0)]) is None
+
+    def test_primary_read_uses_clearer_plate_inside_agreement_group(self):
+        from core.plate_jobs import PlateCandidate
+
+        def candidate(candidate_id, text, size, sharpness):
+            box = (0, 0, size * 3, size)
+            return PlateCandidate(
+                candidate_id, candidate_id, text, "plate", 0.9, 0.8, None, box, box,
+                quality={"plate_width_px": size * 3, "plate_height_px": size,
+                         "laplacian_variance": sharpness},
+            )
+
+        chosen = select_primary_candidate([
+            candidate("a", "ABC123", 12, 80),
+            candidate("b", "ABC123", 30, 120),
+            candidate("c", "ABC124", 45, 150),
+        ])
+        assert chosen.candidate_id == "b"
 
 
 # ----------------------------------------------------------------------

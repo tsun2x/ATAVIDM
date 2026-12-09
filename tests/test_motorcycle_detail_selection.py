@@ -385,6 +385,25 @@ def _feed(collector, frame, dets, first_ts, step=1.0, count=6, frame_offset=0):
 
 
 class TestCollectorBounds:
+    def test_clear_close_up_can_replace_distant_frame_after_scoring_budget(self):
+        writer = _RecordingWriter()
+        collector = _collector(writer=writer, max_scored=2, max_writes=3)
+        frame = _sharp_frame()
+        for number, size in enumerate((24, 24, 64, 100)):
+            timestamp = float(number)
+            collector.observe(
+                frame,
+                [_det(7, "motorcycle", x=290, y=210, w=size, h=size*1.2),
+                 _det(8, "rider", x=295, y=190, w=size*.45, h=size)],
+                frame_number=number,
+                timestamp_sec=timestamp,
+            )
+        collector.wrap_up()
+        candidate = collector.candidates()[0]
+        assert candidate["frame_number"] == 3
+        assert candidate["frame_count"] == 2
+        assert len(writer.calls) <= 3
+
     @pytest.mark.parametrize("linked_time", [1.1, 2.0])
     def test_linked_frame_displaces_sharper_unlinked_frame(self, linked_time):
         collector = _collector()

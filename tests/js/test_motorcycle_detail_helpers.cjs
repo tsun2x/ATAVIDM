@@ -141,6 +141,13 @@ assert.ok(evidenceMarkup.includes('id="detailEvidenceScale"'));
 assert.ok(evidenceMarkup.includes("12.5"));
 assert.ok(evidenceMarkup.includes("Original detection overlay"));
 
+const laterPreferredFrame = detailUi.buildEvidenceMarkup({
+    frame_number: 42,
+    frames: [{ index: 1, frame_number: 14 }, { index: 2, frame_number: 42 }]
+});
+assert.match(laterPreferredFrame, /nav-link active[^>]*data-bs-target="#detailFrame1"/);
+assert.match(laterPreferredFrame, /tab-pane fade show active" id="detailFrame1"/);
+
 const summarizedMarkup = detailUi.buildEvidenceMarkup({
     frames: [{ index: 1, overlay_url: "/summary.jpg" }],
     observations: { frames: [{

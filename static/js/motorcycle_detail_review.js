@@ -194,6 +194,9 @@ function buildUnverifiedHeadBoxes(scanned, frame) {
 
 function buildEvidenceMarkup(item) {
     const frames = Array.isArray(item.frames) ? item.frames : [];
+    const preferred = item.frame_number == null
+        ? -1 : frames.findIndex(frame => frame.frame_number === item.frame_number);
+    const activeFrame = Math.max(0, preferred);
     const tabs = [];
     const panes = [];
     frames.forEach(function (frame, i) {
@@ -201,7 +204,7 @@ function buildEvidenceMarkup(item) {
         const label = "Frame " + (frame.frame_number != null ? frame.frame_number : i + 1);
         tabs.push(
             '<li class="nav-item" role="presentation"><button class="nav-link' +
-            (i === 0 ? " active" : "") + '" data-bs-toggle="tab" data-bs-target="' + target +
+            (i === activeFrame ? " active" : "") + '" data-bs-toggle="tab" data-bs-target="' + target +
             '" type="button" role="tab">' + label + "</button></li>"
         );
         const scene = frame.scene_url
@@ -251,7 +254,7 @@ function buildEvidenceMarkup(item) {
             }).join("") + "</ul></details>"
             : (frame.overlay_url ? '<p class="small text-muted mb-0 mt-2">No detail detections in this crop (not proof of absence).</p>' : "");
         panes.push(
-            '<div class="tab-pane fade' + (i === 0 ? " show active" : "") + '" id="detailFrame' + i + '" role="tabpanel">' +
+            '<div class="tab-pane fade' + (i === activeFrame ? " show active" : "") + '" id="detailFrame' + i + '" role="tabpanel">' +
             '<ul class="nav nav-pills mb-3" role="tablist">' +
             '<li class="nav-item"><span class="nav-link active small">Scene</span></li>' +
             "</ul>" + scene +

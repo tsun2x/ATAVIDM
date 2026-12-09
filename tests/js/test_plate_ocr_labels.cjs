@@ -23,6 +23,20 @@ global.bootstrap = { Modal: function Modal() {}, Toast: function Toast() {} };
 
 const reviewUi = require("../../static/js/review_queue.js");
 
+const platePreview = {
+    attempt_id: "attempt 1", primary_candidate_id: "best",
+    candidates: [{ candidate_id: "other", plate_crop_available: true, plate_crop_name: "other.png" },
+        { candidate_id: "best", plate_crop_available: true, plate_crop_name: "best plate.png",
+            frame_number: 42 }]
+};
+const preview = reviewUi.renderPreferredPlateCrop({ id: 7, plate_machine: platePreview });
+assert.match(preview, /\/api\/review-queue\/7\/plate-crop\/attempt%201\/best%20plate.png/);
+assert.match(preview, /Frame 42/);
+assert.doesNotMatch(preview, /other.png/);
+assert.strictEqual(reviewUi.renderPreferredPlateCrop({
+    id: 7, plate_machine: { ...platePreview, association_uncertain: true }
+}), "");
+
 const copy = reviewUi.plateMachineStateCopy;
 
 // 1. Every machine outcome has an explicit, non-misleading label.
